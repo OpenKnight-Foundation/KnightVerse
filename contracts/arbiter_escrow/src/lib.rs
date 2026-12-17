@@ -15,7 +15,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env,
+    Address, BytesN, Env, Symbol,
 };
 
 // =============================================================================
@@ -84,6 +84,14 @@ pub enum EscrowError {
     ResolutionAvailable = 17,
     /// Caller is not allowed to perform this operation
     Unauthorized = 18,
+    /// The named arbiter is not on this match's panel
+    ArbiterNotOnPanel = 19,
+    /// The named arbiter has already voted and cannot be replaced
+    ArbiterAlreadyVoted = 20,
+    /// The new arbiter would duplicate an existing panel member
+    DuplicateArbiter = 21,
+    /// The new arbiter is one of the match players
+    ArbiterIsPlayer = 22,
 }
 
 // =============================================================================
@@ -161,6 +169,8 @@ pub struct MatchEscrow {
     pub arbitration_deadline: u64,
     /// Deadline of the 7-day time-locked fallback (0 if never disputed)
     pub fallback_deadline: u64,
+    /// SHA-256 hash of the off-chain evidence bundle (zero if never disputed)
+    pub evidence_hash: BytesN<32>,
     pub votes_for_a: u32,
     pub votes_for_b: u32,
     pub votes_for_refund: u32,
@@ -287,6 +297,7 @@ impl ArbiterEscrowContract {
             dispute_started_at: 0,
             arbitration_deadline: 0,
             fallback_deadline: 0,
+            evidence_hash: BytesN::from_array(&env, &[0u8; 32]),
             votes_for_a: 0,
             votes_for_b: 0,
             votes_for_refund: 0,
@@ -426,7 +437,7 @@ impl ArbiterEscrowContract {
     ///
     /// Callable by either player or the admin. Opens the 48-hour arbitration
     /// window and arms the 7-day time-locked fallback.
-    pub fn dispute_match(env: Env, match_id: u64, caller: Address) {
+    pub fn dispute_match(env: Env, match_id: u64, caller: Address, evidence_hash: BytesN<32>) {
         caller.require_auth();
 
         let mut escrow = Self::read_escrow(&env, match_id);
@@ -444,6 +455,7 @@ impl ArbiterEscrowContract {
         escrow.dispute_started_at = now;
         escrow.arbitration_deadline = now + ARBITRATION_WINDOW_SECS;
         escrow.fallback_deadline = now + FALLBACK_TIMEOUT_SECS;
+        escrow.evidence_hash = evidence_hash.clone();
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
@@ -454,7 +466,64 @@ impl ArbiterEscrowContract {
                 caller,
                 escrow.arbitration_deadline,
                 escrow.fallback_deadline,
+                evidence_hash,
             ),
+        );
+    }
+
+    /// Replace an unresponsive arbiter while the dispute is still open.
+    ///
+    /// Admin-only. The outgoing arbiter must not have voted yet, and the
+    /// arbitration deadline must not have passed. The deadline is never
+    /// extended by this operation.
+    pub fn replace_arbiter(
+        env: Env,
+        match_id: u64,
+        admin: Address,
+        old: Address,
+        new: Address,
+    ) {
+        admin.require_auth();
+        Self::check_admin(&env, &admin);
+
+        let mut escrow = Self::read_escrow(&env, match_id);
+        if escrow.status != EscrowStatus::Disputed {
+            panic_with_error!(&env, EscrowError::InvalidStatus);
+        }
+        if env.ledger().timestamp() >= escrow.arbitration_deadline {
+            panic_with_error!(&env, EscrowError::ArbitrationWindowClosed);
+        }
+        if !Self::is_arbiter(&escrow, &old) {
+            panic_with_error!(&env, EscrowError::ArbiterNotOnPanel);
+        }
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::ArbiterVote(match_id, old.clone()))
+        {
+            panic_with_error!(&env, EscrowError::ArbiterAlreadyVoted);
+        }
+        if new == escrow.arbiter_1 || new == escrow.arbiter_2 || new == escrow.arbiter_3 {
+            panic_with_error!(&env, EscrowError::DuplicateArbiter);
+        }
+        if new == escrow.player_a || new == escrow.player_b {
+            panic_with_error!(&env, EscrowError::ArbiterIsPlayer);
+        }
+
+        if old == escrow.arbiter_1 {
+            escrow.arbiter_1 = new.clone();
+        } else if old == escrow.arbiter_2 {
+            escrow.arbiter_2 = new.clone();
+        } else {
+            escrow.arbiter_3 = new.clone();
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(match_id), &escrow);
+
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_replaced"), match_id),
+            (old, new),
         );
     }
 

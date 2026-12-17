@@ -1,4 +1,7 @@
 #![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     BytesN, Env, Map, String, Symbol,
@@ -26,6 +29,10 @@ const MINTER_REGISTRY: Symbol = symbol_short!("MINTER");
 const METADATA_VERSION: Symbol = symbol_short!("META_VER");
 // Pausable extension (SC-11)
 const PAUSED: Symbol = symbol_short!("PAUSED");
+// Collection-level metadata (SC-135)
+const COLLECTION_NAME: Symbol = symbol_short!("C_NAME");
+const COLLECTION_SYMBOL: Symbol = symbol_short!("C_SYMBOL");
+const BASE_URI: Symbol = symbol_short!("BASE_URI");
 
 // Contract errors
 #[contracterror]
@@ -47,7 +54,28 @@ pub enum ContractError {
     AlreadyPaused = 10,
     /// Contract is not currently paused
     NotPaused = 11,
+    /// An owner cannot approve themselves as an operator
+    InvalidOperator = 12,
+    /// Spender is not approved to transfer this token
+    NotApproved = 13,
 }
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenApproval {
+    pub spender: Address,
+    pub expiration_ledger: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalKey {
+    Token(u64),
+    Operator(Address, Address),
+}
+
+const APPROVAL_TTL_THRESHOLD: u32 = 100_000;
+const APPROVAL_TTL_EXTEND_TO: u32 = 500_000;
 
 #[contract]
 pub struct AINFTContract;
@@ -64,9 +92,105 @@ impl AINFTContract {
         env.storage().instance().set(&NFT_COUNTER, &0u64);
     }
 
+    /// Initialize with explicit collection metadata. Behaves like `initialize`
+    /// but also records the name, symbol, and base token URI.
+    pub fn initialize_with_metadata(
+        env: Env,
+        admin: Address,
+        name: String,
+        symbol: String,
+        base_uri: String,
+    ) {
+        Self::initialize(env.clone(), admin);
+        env.storage().instance().set(&COLLECTION_NAME, &name);
+        env.storage().instance().set(&COLLECTION_SYMBOL, &symbol);
+        env.storage().instance().set(&BASE_URI, &base_uri);
+        env.events().publish(
+            (symbol_short!("ai_nft"), Symbol::new(&env, "collection")),
+            (name, symbol, base_uri),
+        );
+    }
+
     /// Get the current admin
     pub fn admin(env: Env) -> Address {
         env.storage().instance().get(&ADMIN).expect("Admin not set")
+    }
+
+    // ── Collection-level metadata (SC-135) ────────────────────────────────────
+
+    /// Collection display name. Defaults when the field was never set.
+    pub fn name(env: Env) -> String {
+        env.storage()
+            .instance()
+            .get(&COLLECTION_NAME)
+            .unwrap_or_else(|| String::from_str(&env, "KnightVerse AI NFT"))
+    }
+
+    /// Collection symbol. Defaults when the field was never set.
+    pub fn symbol(env: Env) -> String {
+        env.storage()
+            .instance()
+            .get(&COLLECTION_SYMBOL)
+            .unwrap_or_else(|| String::from_str(&env, "KVAINFT"))
+    }
+
+    /// Base URI used to build per-token URIs. Defaults when never set.
+    pub fn base_uri(env: Env) -> String {
+        env.storage()
+            .instance()
+            .get(&BASE_URI)
+            .unwrap_or_else(|| String::from_str(&env, "ipfs://knightverse/ai-nft/"))
+    }
+
+    /// Admin-only base URI update. Emits an event for indexers.
+    pub fn set_base_uri(env: Env, caller: Address, base_uri: String) -> Result<(), ContractError> {
+        caller.require_auth();
+        let admin: Address = env.storage().instance().get(&ADMIN).expect("Admin not set");
+        if caller != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        env.storage().instance().set(&BASE_URI, &base_uri);
+        env.events().publish(
+            (symbol_short!("ai_nft"), symbol_short!("baseuri")),
+            (caller, base_uri),
+        );
+        Ok(())
+    }
+
+    /// Fully qualified token URI: base URI followed by the token id.
+    pub fn token_uri(env: Env, nft_id: u64) -> Result<String, ContractError> {
+        let owners: Map<u64, Address> = env
+            .storage()
+            .instance()
+            .get(&NFT_OWNERS)
+            .ok_or(ContractError::NFTNotFound)?;
+        if !owners.contains_key(nft_id) {
+            return Err(ContractError::NFTNotFound);
+        }
+
+        let base: String = Self::base_uri(env.clone());
+        let base_len = base.len() as usize;
+        let mut base_bytes = Vec::new();
+        base_bytes.resize(base_len, 0u8);
+        base.copy_into_slice(&mut base_bytes);
+
+        let mut uri_bytes = Vec::with_capacity(base_len + 20);
+        uri_bytes.extend_from_slice(&base_bytes);
+        let mut digits = [0u8; 20];
+        let mut value = nft_id;
+        let mut len: usize = 0;
+        loop {
+            digits[len] = b'0' + (value % 10) as u8;
+            len += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        for i in (0..len).rev() {
+            uri_bytes.push(digits[i]);
+        }
+        Ok(String::from_bytes(&env, &uri_bytes))
     }
 
     // ── Pausable extension (SC-11) ────────────────────────────────────────────
@@ -181,20 +305,186 @@ impl AINFTContract {
     /// Transfer NFT from current owner to a new owner
     pub fn transfer(env: Env, nft_id: u64, to: Address) -> Result<(), ContractError> {
         Self::check_not_paused(&env);
+        let owners: Map<u64, Address> = env
+            .storage()
+            .instance()
+            .get(&NFT_OWNERS)
+            .ok_or(ContractError::NFTNotFound)?;
+        let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
+        current_owner.require_auth();
+        Self::transfer_owned(&env, current_owner, to, nft_id)
+    }
+
+    // ── Token and operator approvals (SC-133) ─────────────────────────────────
+
+    /// Approve `spender` to transfer one token until `expiration_ledger`.
+    /// The current owner must authorize the call.
+    pub fn approve(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        nft_id: u64,
+        expiration_ledger: u32,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        owner.require_auth();
+        let owners: Map<u64, Address> = env
+            .storage()
+            .instance()
+            .get(&NFT_OWNERS)
+            .ok_or(ContractError::NFTNotFound)?;
+        let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
+        if current_owner != owner {
+            return Err(ContractError::NotAuthorized);
+        }
+
+        let key = ApprovalKey::Token(nft_id);
+        let approval = TokenApproval {
+            spender: spender.clone(),
+            expiration_ledger,
+        };
+        env.storage().persistent().set(&key, &approval);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, APPROVAL_TTL_THRESHOLD, APPROVAL_TTL_EXTEND_TO);
+        env.events().publish(
+            (symbol_short!("ai_nft"), symbol_short!("approve")),
+            (owner, spender, nft_id, expiration_ledger),
+        );
+        Ok(())
+    }
+
+    /// Return the approved spender for a token, if the approval is unexpired.
+    pub fn get_approved(env: Env, nft_id: u64) -> Option<Address> {
+        let key = ApprovalKey::Token(nft_id);
+        let approval: Option<TokenApproval> = env.storage().persistent().get(&key);
+        match approval {
+            Some(approval)
+                if env.ledger().sequence() < approval.expiration_ledger =>
+            {
+                Some(approval.spender)
+            }
+            _ => None,
+        }
+    }
+
+    /// Transfer a token using a per-token approval.
+    pub fn transfer_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        to: Address,
+        nft_id: u64,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        spender.require_auth();
+        let owners: Map<u64, Address> = env
+            .storage()
+            .instance()
+            .get(&NFT_OWNERS)
+            .ok_or(ContractError::NFTNotFound)?;
+        let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
+        if current_owner != from {
+            return Err(ContractError::NotAuthorized);
+        }
+        let key = ApprovalKey::Token(nft_id);
+        let approval: TokenApproval = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::NotApproved)?;
+        if approval.spender != spender
+            || env.ledger().sequence() >= approval.expiration_ledger
+        {
+            return Err(ContractError::NotApproved);
+        }
+        env.storage().persistent().remove(&key);
+        Self::transfer_owned(&env, from, to, nft_id)
+    }
+
+    /// Grant or revoke an operator that may transfer all of `owner`'s tokens.
+    pub fn set_approval_for_all(
+        env: Env,
+        owner: Address,
+        operator: Address,
+        approved: bool,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        owner.require_auth();
+        if owner == operator {
+            return Err(ContractError::InvalidOperator);
+        }
+        let key = ApprovalKey::Operator(owner.clone(), operator.clone());
+        if approved {
+            env.storage().persistent().set(&key, &true);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, APPROVAL_TTL_THRESHOLD, APPROVAL_TTL_EXTEND_TO);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        env.events().publish(
+            (symbol_short!("ai_nft"), Symbol::new(&env, "approval_for_all")),
+            (owner, operator, approved),
+        );
+        Ok(())
+    }
+
+    /// Whether `operator` is approved for all of `owner`'s tokens.
+    pub fn is_approved_for_all(env: Env, owner: Address, operator: Address) -> bool {
+        let key = ApprovalKey::Operator(owner, operator);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(false)
+    }
+
+    /// Transfer a token using an operator approval.
+    pub fn operator_transfer(
+        env: Env,
+        operator: Address,
+        from: Address,
+        to: Address,
+        nft_id: u64,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        operator.require_auth();
+        let owners: Map<u64, Address> = env
+            .storage()
+            .instance()
+            .get(&NFT_OWNERS)
+            .ok_or(ContractError::NFTNotFound)?;
+        let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
+        if current_owner != from {
+            return Err(ContractError::NotAuthorized);
+        }
+        if !Self::is_approved_for_all(env.clone(), from.clone(), operator.clone()) {
+            return Err(ContractError::NotApproved);
+        }
+        env.storage()
+            .persistent()
+            .remove(&ApprovalKey::Token(nft_id));
+        Self::transfer_owned(&env, from, to, nft_id)
+    }
+
+    fn transfer_owned(
+        env: &Env,
+        from: Address,
+        to: Address,
+        nft_id: u64,
+    ) -> Result<(), ContractError> {
         let mut owners: Map<u64, Address> = env
             .storage()
             .instance()
             .get(&NFT_OWNERS)
             .ok_or(ContractError::NFTNotFound)?;
-
         let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
-        current_owner.require_auth();
-
-        // Update owner in NFT_OWNERS
+        if current_owner != from {
+            return Err(ContractError::NotAuthorized);
+        }
         owners.set(nft_id, to.clone());
         env.storage().instance().set(&NFT_OWNERS, &owners);
 
-        // Update owner in NFT_METADATA
         let mut nft_metadata: Map<u64, AINFTMetadata> = env
             .storage()
             .instance()
@@ -205,12 +495,14 @@ impl AINFTContract {
         nft_metadata.set(nft_id, nft);
         env.storage().instance().set(&NFT_METADATA, &nft_metadata);
 
-        // Emit NFT transferred event
+        env.storage()
+            .persistent()
+            .remove(&ApprovalKey::Token(nft_id));
+
         env.events().publish(
             (symbol_short!("ai_nft"), symbol_short!("transfer")),
-            (nft_id, current_owner, to),
+            (nft_id, from, to),
         );
-
         Ok(())
     }
 
@@ -327,6 +619,11 @@ impl AINFTContract {
             return Err(ContractError::NotAuthorized);
         }
 
+        // Clear any outstanding per-token approval.
+        env.storage()
+            .persistent()
+            .remove(&ApprovalKey::Token(nft_id));
+
         // Remove owner entry
         owners.remove(nft_id);
         env.storage().instance().set(&NFT_OWNERS, &owners);
@@ -370,7 +667,7 @@ impl AINFTContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
     use soroban_sdk::{Address, BytesN, Env};
 
     #[test]
@@ -679,6 +976,166 @@ mod tests {
         client.pause(&admin);
         let result = client.try_burn(&minter, &nft_id);
         assert!(result.is_err(), "burn should fail when paused");
+    }
+
+    // ── Collection metadata / SC-135 tests ────────────────────────────────────
+
+    #[test]
+    fn test_collection_metadata_and_token_uri() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+
+        client.initialize_with_metadata(
+            &admin,
+            &String::from_str(&env, "Knight Heroes"),
+            &String::from_str(&env, "KNH"),
+            &String::from_str(&env, "ipfs://collection/"),
+        );
+
+        assert_eq!(client.name(), String::from_str(&env, "Knight Heroes"));
+        assert_eq!(client.symbol(), String::from_str(&env, "KNH"));
+        assert_eq!(client.base_uri(), String::from_str(&env, "ipfs://collection/"));
+
+        let nft_id = client.mint(
+            &minter,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &String::from_str(&env, "hero"),
+        );
+        assert_eq!(
+            client.token_uri(&nft_id),
+            String::from_str(&env, "ipfs://collection/1")
+        );
+        assert!(client.try_token_uri(&999u64).is_err());
+
+        client.set_base_uri(&admin, &String::from_str(&env, "https://nft.example/"));
+        assert_eq!(
+            client.token_uri(&nft_id),
+            String::from_str(&env, "https://nft.example/1")
+        );
+        assert!(client
+            .try_set_base_uri(&minter, &String::from_str(&env, "https://bad.example/"))
+            .is_err());
+    }
+
+    #[test]
+    fn test_collection_metadata_defaults_when_not_initialized_with_metadata() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        assert!(!client.name().is_empty());
+        assert!(!client.symbol().is_empty());
+        let nft_id = client.mint(
+            &minter,
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &String::from_str(&env, "default-meta"),
+        );
+        assert!(!client.token_uri(&nft_id).is_empty());
+    }
+
+    // ── Token / operator approval tests / SC-133 ──────────────────────────────
+
+    #[test]
+    fn test_token_approval_transfer_from_and_expiry() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        let hash = BytesN::from_array(&env, &[3u8; 32]);
+        let first = client.mint(&owner, &hash, &String::from_str(&env, "first"));
+        let second = client.mint(&owner, &hash, &String::from_str(&env, "second"));
+
+        env.ledger().set_sequence_number(100);
+        client.approve(&owner, &spender, &first, &110);
+        assert_eq!(client.get_approved(&first), Some(spender.clone()));
+        assert_eq!(client.get_approved(&second), None);
+
+        client.transfer_from(&spender, &owner, &buyer, &first);
+        assert_eq!(client.owner_of(&first), buyer);
+        assert_eq!(client.get_approved(&first), None);
+        assert!(client.try_transfer_from(&spender, &buyer, &owner, &first).is_err());
+
+        env.ledger().set_sequence_number(100);
+        client.approve(&owner, &spender, &second, &101);
+        env.ledger().set_sequence_number(101);
+        assert_eq!(client.get_approved(&second), None);
+        assert!(client.try_transfer_from(&spender, &owner, &buyer, &second).is_err());
+    }
+
+    #[test]
+    fn test_operator_approval_transfer_and_revocation() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let operator = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        let nft_id = client.mint(
+            &owner,
+            &BytesN::from_array(&env, &[4u8; 32]),
+            &String::from_str(&env, "operator-managed"),
+        );
+
+        assert!(client.try_set_approval_for_all(&owner, &owner, &true).is_err());
+        client.set_approval_for_all(&owner, &operator, &true);
+        assert_eq!(client.is_approved_for_all(&owner, &operator), true);
+
+        client.operator_transfer(&operator, &owner, &buyer, &nft_id);
+        assert_eq!(client.owner_of(&nft_id), buyer);
+        assert!(client.try_operator_transfer(&operator, &owner, &buyer, &nft_id).is_err());
+
+        client.set_approval_for_all(&buyer, &operator, &true);
+        client.set_approval_for_all(&buyer, &operator, &false);
+        assert_eq!(client.is_approved_for_all(&buyer, &operator), false);
+        assert!(client.try_operator_transfer(&operator, &buyer, &owner, &nft_id).is_err());
+    }
+
+    #[test]
+    fn test_transfer_and_burn_clear_token_approval() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        let hash = BytesN::from_array(&env, &[5u8; 32]);
+        let first = client.mint(&owner, &hash, &String::from_str(&env, "first"));
+        let second = client.mint(&owner, &hash, &String::from_str(&env, "second"));
+
+        client.approve(&owner, &spender, &first, &200);
+        client.transfer(&first, &buyer);
+        assert_eq!(client.get_approved(&first), None);
+
+        client.approve(&owner, &spender, &second, &200);
+        client.burn(&owner, &second);
+        assert_eq!(client.get_approved(&second), None);
     }
 }
 

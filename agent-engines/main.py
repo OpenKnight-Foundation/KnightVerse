@@ -27,6 +27,7 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from gpu_worker.rate_limiter import RateLimiter
 
 # Configure logging with a professional format
 logging.basicConfig(

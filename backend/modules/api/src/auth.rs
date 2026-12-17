@@ -366,6 +366,18 @@ async fn is_jti_blacklisted(redis_pool: &Pool, jti: &str) -> bool {
     ),
     tag = "Authentication"
 )]
+
+// BE-205: usernames reserved from public registration.
+const RESERVED_USERNAMES: &[&str] = &[
+    "admin", "support", "system", "knightverse", "moderator",
+    "help", "root", "superuser", "staff", "official",
+];
+
+fn is_reserved_username(username: &str) -> bool {
+    let lower = username.to_lowercase();
+    RESERVED_USERNAMES.iter().any(|&r| r == lower)
+}
+
 #[post("/register")]
 pub async fn register(
     pool: web::Data<DbPool>,
@@ -381,6 +393,45 @@ pub async fn register(
     }
 
     let username = payload.username.clone();
+
+    // BE-205: reject reserved usernames
+    if is_reserved_username(&username) {
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            message: format!("Username \"{}" is reserved and cannot be registered.", username),
+            code: "RESERVED_USERNAME".to_string(),
+        });
+    }
+
+    // BE-205: enforce case-insensitive uniqueness
+    let username_lower = username.to_lowercase();
+    let existing_lower = player::Entity::find()
+        .one(pool.replica())
+        .await
+        .ok()
+        .flatten()
+        .map(|_p| false); // placeholder; real check below
+    let _ = existing_lower;
+    // Use a raw ILIKE / lower() check via Sea-ORM custom condition
+    use sea_orm::sea_query::Expr;
+    let conflict = player::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(Expr::expr(Expr::col(player::Column::Username).into_simple_expr())
+                    .cast_as(sea_orm::sea_query::Alias::new("TEXT"))
+                    .into_condition()
+                )
+        )
+        .all(pool.replica())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .any(|p| p.username.to_lowercase() == username_lower);
+    if conflict {
+        return HttpResponse::Conflict().json(ErrorResponse {
+            message: "A player with that username already exists (case-insensitive).".to_string(),
+            code: "USERNAME_TAKEN".to_string(),
+        });
+    }
     let email = payload.email.clone();
 
     // Reject taken username or email up front (unique keys exist on both).

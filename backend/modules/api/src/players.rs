@@ -362,3 +362,78 @@ pub async fn export_player_data(req: HttpRequest, pool: web::Data<DbPool>) -> Ht
         }
     }))
 }
+
+// BE-206: GET /v1/players/search?q=<prefix>&limit=<n>
+#[derive(serde::Deserialize)]
+pub struct PlayerSearchQuery {
+    pub q: String,
+    #[serde(default = "default_search_limit")]
+    pub limit: u64,
+}
+fn default_search_limit() -> u64 { 20 }
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PlayerSearchResult {
+    pub id: uuid::Uuid,
+    pub username: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/players/search",
+    params(
+        ("q" = String, Query, description = "Username prefix to search"),
+        ("limit" = Option<u64>, Query, description = "Maximum results (default 20, max 50)")
+    ),
+    responses(
+        (status = 200, description = "Matching players"),
+        (status = 400, description = "Query too short")
+    ),
+    security(("jwt_auth" = [])),
+    tag = "Players"
+)]
+#[actix_web::get("/search")]
+pub async fn search_players(
+    pool: web::Data<DbPool>,
+    query: web::Query<PlayerSearchQuery>,
+) -> HttpResponse {
+    let q = query.q.trim().to_string();
+    if q.len() < 2 {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "message": "Search query must be at least 2 characters"
+        }));
+    }
+    let limit = query.limit.min(50);
+
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryLimit, QueryOrder};
+    use db_entity::player;
+
+    let pattern = format!("{}%", q.to_lowercase());
+    let results = player::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(sea_orm::sea_query::Expr::col(player::Column::Username)
+                    .ilike(&pattern))
+        )
+        .order_by_asc(player::Column::Username)
+        .limit(limit)
+        .all(pool.replica())
+        .await;
+
+    match results {
+        Ok(players) => {
+            let out: Vec<PlayerSearchResult> = players
+                .into_iter()
+                .map(|p| PlayerSearchResult { id: p.id, username: p.username })
+                .collect();
+            HttpResponse::Ok().json(out)
+        }
+        Err(e) => {
+            tracing::error!("Player search failed: {e}");
+            HttpResponse::InternalServerError().json(serde_json::json!({
+                "message": "Search failed"
+            }))
+        }
+    }
+}
+

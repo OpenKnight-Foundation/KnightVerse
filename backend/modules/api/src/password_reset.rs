@@ -1,3 +1,16 @@
+
+// BE-204: bundled top-10 most common passwords to block.
+// Extend this list or load from an embedded file for production use.
+const COMMON_PASSWORDS: &[&str] = &[
+    "password", "password1", "password123", "123456789", "12345678",
+    "1234567890", "qwerty123", "iloveyou", "admin1234", "letmein1",
+];
+
+fn is_common_password(pw: &str) -> bool {
+    let lower = pw.to_lowercase();
+    COMMON_PASSWORDS.iter().any(|&p| p == lower)
+}
+
 // BE-159: password reset flow. Both endpoints are mounted inside the auth
 // scope, which already applies the governor and Redis rate limiters.
 use actix_web::{post, web, HttpResponse};
@@ -94,9 +107,15 @@ pub async fn reset_password(
     pool: web::Data<DbPool>,
     payload: web::Json<ResetRequest>,
 ) -> HttpResponse {
-    if payload.new_password.len() < 8 || payload.new_password.len() > 64 {
+    // BE-204: enforce policy (min 10, max 128) and reject common passwords
+    if payload.new_password.len() < 10 || payload.new_password.len() > 128 {
         return HttpResponse::BadRequest().json(ResetResponse {
-            message: "Password must be between 8 and 64 characters".to_string(),
+            message: "Password must be between 10 and 128 characters".to_string(),
+        });
+    }
+    if is_common_password(&payload.new_password) {
+        return HttpResponse::BadRequest().json(ResetResponse {
+            message: "Password is too common. Choose a less predictable password.".to_string(),
         });
     }
 

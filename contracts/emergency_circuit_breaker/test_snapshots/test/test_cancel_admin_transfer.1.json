@@ -427,7 +427,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "adminprop"
+                "symbol": "adm_prop"
               }
             ],
             "data": {
@@ -501,7 +501,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "admincncl"
+                "symbol": "adm_cncl"
               }
             ],
             "data": {

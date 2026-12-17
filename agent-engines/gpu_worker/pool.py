@@ -34,6 +34,18 @@ from gpu_worker.maia_config import MaiaConfig
 
 logger = logging.getLogger("KnightVerse.WorkerPool")
 
+# Workers in these states must never receive new analysis work.
+_UNASSIGNABLE_WORKER_STATUSES = {"error", "offline", "shutting_down"}
+
+
+def _is_worker_assignable(worker: Any) -> bool:
+    """Return False when a worker is in an errored or offline state."""
+    status = getattr(worker, "status", None)
+    if status is None:
+        return True
+    status_value = status.value if hasattr(status, "value") else status
+    return str(status_value).lower() not in _UNASSIGNABLE_WORKER_STATUSES
+
 # Prometheus Metrics for AI Worker Pool
 WORKER_COUNT = Gauge('ai_worker_pool_size', 'Number of active AI workers in the pool')
 JOBS_PROCESSED = Counter('ai_worker_jobs_processed_total', 'Total number of jobs processed by the AI worker pool')
@@ -395,7 +407,8 @@ class AutoscalingWorkerPool:
                 indexed_candidates = [
                     (index, worker)
                     for index, worker in enumerate(self._workers)
-                    if (worker.load + self._reservations[index])
+                    if _is_worker_assignable(worker)
+                    and (worker.load + self._reservations[index])
                     < worker.config.max_concurrent_analyses
                 ]
                 if indexed_candidates:
@@ -422,6 +435,7 @@ class AutoscalingWorkerPool:
                     (index, worker)
                     for index, worker in enumerate(self._maia_workers)
                     if worker.config.maia_models[0].elo == elo
+                    and _is_worker_assignable(worker)
                     and (worker.load + self._maia_reservations[index])
                     < worker.config.max_concurrent_analyses
                 ]

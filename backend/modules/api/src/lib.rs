@@ -2,6 +2,7 @@ pub mod admin;
 pub mod archive;
 pub mod ai;
 pub mod auth;
+pub mod auth_events;
 pub mod chess960;
 #[cfg(test)]
 mod auth_tests;

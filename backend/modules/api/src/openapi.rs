@@ -1,5 +1,5 @@
 use crate::{
-    ai, auth, chess960, games, lc0, leaderboard, pairings, password_reset, players, tournaments,
+    ai, auth, auth_events, chess960, games, lc0, leaderboard, pairings, password_reset, players, tournaments,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::Modify;
@@ -47,6 +47,7 @@ impl Modify for SecurityAddon {
         // Authentication endpoints
         auth::login,
         auth::register,
+        auth_events::list_auth_events,
         password_reset::forgot_password,
         password_reset::reset_password,
 

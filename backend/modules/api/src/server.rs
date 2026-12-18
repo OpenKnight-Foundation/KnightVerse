@@ -249,6 +249,8 @@ pub async fn main() -> std::io::Result<()> {
     info!("Starting HTTP server on {}", server_addr);
 
     // Define the app factory closure
+    // Cloned before `app_factory` takes ownership of `db_pool` (BE-199 purge job).
+    let purge_pool = (*db_pool).clone();
     let app_factory = move || {
         let db_pool = db_pool.clone();
         let jwt_service = jwt_service.clone();
@@ -571,30 +573,27 @@ pub async fn main() -> std::io::Result<()> {
     // BE-199: purge expired refresh, verification and reset tokens on startup
     // then every hour so stale rows don't accumulate indefinitely.
     {
-        let purge_pool = (*db_pool).clone();
-        let purge_redis = redis_pool.clone();
         tokio::spawn(async move {
             loop {
-                // Expired refresh tokens (DB)
-                if let Ok(db) = purge_pool.try_primary() {
-                    let _ = sea_orm::Statement::from_string(
-                        sea_orm::DatabaseBackend::Postgres,
-                        "DELETE FROM refresh_token WHERE expires_at < NOW()".to_owned(),
-                    );
-                    let _ = purge_pool.primary()
+                use sea_orm::ConnectionTrait;
+                // Expired refresh and password-reset tokens (DB).
+                for table in ["smdb.refresh_tokens", "smdb.password_reset_tokens"] {
+                    let sql = format!("DELETE FROM {table} WHERE expires_at < NOW()");
+                    match purge_pool
+                        .primary()
                         .execute(sea_orm::Statement::from_string(
                             sea_orm::DatabaseBackend::Postgres,
-                            "DELETE FROM refresh_token WHERE expires_at < NOW()".to_owned(),
+                            sql,
                         ))
-                        .await;
-                    // Expired password-reset tokens (DB)
-                    let _ = purge_pool.primary()
-                        .execute(sea_orm::Statement::from_string(
-                            sea_orm::DatabaseBackend::Postgres,
-                            "DELETE FROM password_reset_token WHERE expires_at < NOW()".to_owned(),
-                        ))
-                        .await;
-                    let _ = db; // silence unused warning
+                        .await
+                    {
+                        Ok(result) => tracing::info!(
+                            table,
+                            removed = result.rows_affected(),
+                            "purged expired tokens"
+                        ),
+                        Err(error) => tracing::warn!(table, %error, "token purge failed"),
+                    }
                 }
                 // Expired email-verification tokens are auto-removed by Redis TTL.
                 // Sleep one hour before the next sweep.

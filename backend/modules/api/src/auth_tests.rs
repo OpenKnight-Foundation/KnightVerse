@@ -10,6 +10,15 @@ mod tests {
     use dto::auth::LoginRequest;
     use security::{JwtService, TokenService, TokenServiceError};
 
+    /// Redis pool pointing at a closed port. `login` needs a pool for the
+    /// account-lockout counter (BE-203) and skips it when Redis is down.
+    fn unreachable_redis() -> web::Data<deadpool_redis::Pool> {
+        web::Data::new(
+            matchmaking::redis::create_redis_pool("redis://127.0.0.1:1")
+                .expect("pool construction does not connect"),
+        )
+    }
+
     /// Build an in-memory SQLite DbPool for testing.
     ///
     /// Both primary and replica point to the same SQLite connection so tests
@@ -48,6 +57,7 @@ mod tests {
             App::new()
                 .app_data(pool)
                 .app_data(jwt_service)
+                .app_data(unreachable_redis())
                 .service(login),
         )
         .await;
@@ -76,6 +86,7 @@ mod tests {
             App::new()
                 .app_data(pool)
                 .app_data(jwt_service)
+                .app_data(unreachable_redis())
                 .service(login),
         )
         .await;

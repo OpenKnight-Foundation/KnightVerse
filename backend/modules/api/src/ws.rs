@@ -1187,7 +1187,7 @@ pub async fn ws_route(
     // that would let a client allocate unbounded server memory.
     const MAX_WS_FRAME_SIZE: usize = 16 * 1024; // 16 KiB
 
-    ws::start(
+    ws::WsResponseBuilder::new(
         WsSession {
             game_id,
             lobby: lobby.get_ref().clone(),
@@ -1212,8 +1212,10 @@ pub async fn ws_route(
             ),
         },
         &req,
-        stream.limit(MAX_WS_FRAME_SIZE),
+        stream,
     )
+    .frame_size(MAX_WS_FRAME_SIZE)
+    .start()
 }
 
 /// Validate access token

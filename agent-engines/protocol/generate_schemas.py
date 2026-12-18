@@ -22,10 +22,16 @@ SCHEMAS = {
 }
 
 
+INBOUND = {"analysis", "nl_request"}
+
+
 def main() -> None:
     target = Path(__file__).resolve().parent
     for name, model in SCHEMAS.items():
-        schema = model.model_json_schema()
+        # Clients may omit defaulted fields (validation schema); the server
+        # always sends them (serialization schema, defaults required).
+        mode = "validation" if name in INBOUND else "serialization"
+        schema = model.model_json_schema(mode=mode)
         (target / f"{name}.schema.json").write_text(
             json.dumps(schema, indent=2) + "\n", encoding="utf-8"
         )

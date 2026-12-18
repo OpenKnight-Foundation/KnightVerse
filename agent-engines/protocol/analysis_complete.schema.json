@@ -115,6 +115,7 @@
     },
     "type": {
       "const": "analysis_complete",
+      "default": "analysis_complete",
       "title": "Type",
       "type": "string"
     },
@@ -123,6 +124,7 @@
     }
   },
   "required": [
+    "version",
     "type",
     "payload"
   ],

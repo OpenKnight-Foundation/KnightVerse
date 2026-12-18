@@ -1,7 +1,5 @@
 #![no_std]
-extern crate alloc;
 
-use alloc::vec::Vec;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     BytesN, Env, Map, String, Symbol,
@@ -34,6 +32,8 @@ const PAUSED: Symbol = symbol_short!("PAUSED");
 const COLLECTION_NAME: Symbol = symbol_short!("C_NAME");
 const COLLECTION_SYMBOL: Symbol = symbol_short!("C_SYMBOL");
 const BASE_URI: Symbol = symbol_short!("BASE_URI");
+/// Longest base URI accepted, so `token_uri` fits a fixed stack buffer.
+const MAX_BASE_URI_LEN: usize = 200;
 // Optional supply cap (SC-137)
 const MAX_SUPPLY: Symbol = symbol_short!("MAX_SUP");
 
@@ -69,6 +69,8 @@ pub enum ContractError {
     InvalidOperator = 16,
     /// Spender is not approved to transfer this token
     NotApproved = 17,
+    /// The base URI exceeds `MAX_BASE_URI_LEN` bytes
+    BaseUriTooLong = 18,
 }
 
 #[contracttype]
@@ -113,6 +115,9 @@ impl AINFTContract {
         symbol: String,
         base_uri: String,
     ) {
+        if base_uri.len() as usize > MAX_BASE_URI_LEN {
+            panic_with_error!(&env, ContractError::BaseUriTooLong);
+        }
         Self::initialize(env.clone(), admin);
         env.storage().instance().set(&COLLECTION_NAME, &name);
         env.storage().instance().set(&COLLECTION_SYMBOL, &symbol);
@@ -161,6 +166,9 @@ impl AINFTContract {
         if caller != admin {
             return Err(ContractError::NotAdmin);
         }
+        if base_uri.len() as usize > MAX_BASE_URI_LEN {
+            return Err(ContractError::BaseUriTooLong);
+        }
         env.storage().instance().set(&BASE_URI, &base_uri);
         env.events().publish(
             (symbol_short!("ai_nft"), symbol_short!("baseuri")),
@@ -182,12 +190,13 @@ impl AINFTContract {
 
         let base: String = Self::base_uri(env.clone());
         let base_len = base.len() as usize;
-        let mut base_bytes = Vec::new();
-        base_bytes.resize(base_len, 0u8);
-        base.copy_into_slice(&mut base_bytes);
-
-        let mut uri_bytes = Vec::with_capacity(base_len + 20);
-        uri_bytes.extend_from_slice(&base_bytes);
+        if base_len > MAX_BASE_URI_LEN {
+            return Err(ContractError::BaseUriTooLong);
+        }
+        // Stack buffer (contracts have no heap allocator): the base URI plus
+        // at most 20 decimal digits of a u64 token id.
+        let mut buf = [0u8; MAX_BASE_URI_LEN + 20];
+        base.copy_into_slice(&mut buf[..base_len]);
         let mut digits = [0u8; 20];
         let mut value = nft_id;
         let mut len: usize = 0;
@@ -199,10 +208,10 @@ impl AINFTContract {
                 break;
             }
         }
-        for i in (0..len).rev() {
-            uri_bytes.push(digits[i]);
+        for i in 0..len {
+            buf[base_len + i] = digits[len - 1 - i];
         }
-        Ok(String::from_bytes(&env, &uri_bytes))
+        Ok(String::from_bytes(&env, &buf[..base_len + len]))
     }
 
     // ── Pausable extension (SC-11) ────────────────────────────────────────────
@@ -272,12 +281,7 @@ impl AINFTContract {
 
         // NFT ids are monotonic; live supply is tracked separately so burns
         // never cause a later mint to reuse an existing token id.
-        let nft_counter: u64 = env
-            .storage()
-            .instance()
-            .get(&NFT_COUNTER)
-            .unwrap_or(0)
-            + 1;
+        let nft_counter: u64 = env.storage().instance().get(&NFT_COUNTER).unwrap_or(0) + 1;
         env.storage().instance().set(&NFT_COUNTER, &nft_counter);
         env.storage()
             .instance()
@@ -388,9 +392,7 @@ impl AINFTContract {
         let key = ApprovalKey::Token(nft_id);
         let approval: Option<TokenApproval> = env.storage().persistent().get(&key);
         match approval {
-            Some(approval)
-                if env.ledger().sequence() < approval.expiration_ledger =>
-            {
+            Some(approval) if env.ledger().sequence() < approval.expiration_ledger => {
                 Some(approval.spender)
             }
             _ => None,
@@ -422,9 +424,7 @@ impl AINFTContract {
             .persistent()
             .get(&key)
             .ok_or(ContractError::NotApproved)?;
-        if approval.spender != spender
-            || env.ledger().sequence() >= approval.expiration_ledger
-        {
+        if approval.spender != spender || env.ledger().sequence() >= approval.expiration_ledger {
             return Err(ContractError::NotApproved);
         }
         env.storage().persistent().remove(&key);
@@ -446,14 +446,19 @@ impl AINFTContract {
         let key = ApprovalKey::Operator(owner.clone(), operator.clone());
         if approved {
             env.storage().persistent().set(&key, &true);
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, APPROVAL_TTL_THRESHOLD, APPROVAL_TTL_EXTEND_TO);
+            env.storage().persistent().extend_ttl(
+                &key,
+                APPROVAL_TTL_THRESHOLD,
+                APPROVAL_TTL_EXTEND_TO,
+            );
         } else {
             env.storage().persistent().remove(&key);
         }
         env.events().publish(
-            (symbol_short!("ai_nft"), Symbol::new(&env, "approval_for_all")),
+            (
+                symbol_short!("ai_nft"),
+                Symbol::new(&env, "approval_for_all"),
+            ),
             (owner, operator, approved),
         );
         Ok(())
@@ -462,10 +467,7 @@ impl AINFTContract {
     /// Whether `operator` is approved for all of `owner`'s tokens.
     pub fn is_approved_for_all(env: Env, owner: Address, operator: Address) -> bool {
         let key = ApprovalKey::Operator(owner, operator);
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(false)
+        env.storage().persistent().get(&key).unwrap_or(false)
     }
 
     /// Transfer a token using an operator approval.
@@ -768,8 +770,7 @@ mod tests {
         let personality = String::from_str(&env, "creative_artist_robot");
 
         // Mint NFT
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &personality);
+        let nft_id = client.mint(&minter, &metadata_hash, &personality);
         assert_eq!(nft_id, 1u64);
 
         // Verify owner
@@ -822,12 +823,10 @@ mod tests {
         let metadata_hash2: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
 
         // Mint first NFT
-        let nft_id1 = client
-            .mint(&minter1, &metadata_hash1, &String::from_str(&env, "bot1"));
+        let nft_id1 = client.mint(&minter1, &metadata_hash1, &String::from_str(&env, "bot1"));
 
         // Mint second NFT with different minter
-        let nft_id2 = client
-            .mint(&minter2, &metadata_hash2, &String::from_str(&env, "bot2"));
+        let nft_id2 = client.mint(&minter2, &metadata_hash2, &String::from_str(&env, "bot2"));
 
         assert_eq!(nft_id1, 1u64);
         assert_eq!(nft_id2, 2u64);
@@ -869,8 +868,7 @@ mod tests {
         let personality = String::from_str(&env, "philosophical_ai");
 
         // Mint with specific hash
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &personality);
+        let nft_id = client.mint(&minter, &metadata_hash, &personality);
 
         // Verify metadata hash is correctly stored and associated with minter
         let retrieved = client.metadata(&nft_id);
@@ -919,8 +917,7 @@ mod tests {
 
         // Mint while not yet paused
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &String::from_str(&env, "live_bot"));
+        let nft_id = client.mint(&minter, &metadata_hash, &String::from_str(&env, "live_bot"));
 
         // Pause and verify transfer is blocked
         client.pause(&admin);
@@ -952,8 +949,7 @@ mod tests {
         client.unpause(&admin);
 
         // Now mint succeeds
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &String::from_str(&env, "bot"));
+        let nft_id = client.mint(&minter, &metadata_hash, &String::from_str(&env, "bot"));
         assert_eq!(client.owner_of(&nft_id), minter);
 
         // And transfer succeeds
@@ -978,8 +974,7 @@ mod tests {
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[7u8; 32]);
         let personality = String::from_str(&env, "burnable_bot");
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &personality);
+        let nft_id = client.mint(&minter, &metadata_hash, &personality);
 
         assert_eq!(client.total_supply(), 1u64);
 
@@ -1005,12 +1000,11 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[8u8; 32]);
-        let nft_id = client
-            .mint(
-                &minter,
-                &metadata_hash,
-                &String::from_str(&env, "protected_bot"),
-            );
+        let nft_id = client.mint(
+            &minter,
+            &metadata_hash,
+            &String::from_str(&env, "protected_bot"),
+        );
 
         let result = client.try_burn(&attacker, &nft_id);
         assert!(
@@ -1054,12 +1048,11 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[9u8; 32]);
-        let nft_id = client
-            .mint(
-                &minter,
-                &metadata_hash,
-                &String::from_str(&env, "pausable_bot"),
-            );
+        let nft_id = client.mint(
+            &minter,
+            &metadata_hash,
+            &String::from_str(&env, "pausable_bot"),
+        );
 
         client.pause(&admin);
         let result = client.try_burn(&minter, &nft_id);
@@ -1079,8 +1072,7 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[10u8; 32]);
-        let nft_id = client
-            .mint(&minter, &metadata_hash, &String::from_str(&env, "safe_bot"));
+        let nft_id = client.mint(&minter, &metadata_hash, &String::from_str(&env, "safe_bot"));
 
         let events_before = env.events().all().len();
         assert!(client.try_transfer(&nft_id, &minter).is_err());
@@ -1103,25 +1095,19 @@ mod tests {
         client.initialize(&admin);
 
         assert_eq!(client.max_supply(), None);
-        assert!(client
-            .try_set_max_supply(&outsider, &Some(2u64))
-            .is_err());
+        assert!(client.try_set_max_supply(&outsider, &Some(2u64)).is_err());
         client.set_max_supply(&admin, &Some(2u64));
         assert_eq!(client.max_supply(), Some(2u64));
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[11u8; 32]);
-        client
-            .mint(&minter, &metadata_hash, &String::from_str(&env, "one"));
-        client
-            .mint(&minter, &metadata_hash, &String::from_str(&env, "two"));
+        client.mint(&minter, &metadata_hash, &String::from_str(&env, "one"));
+        client.mint(&minter, &metadata_hash, &String::from_str(&env, "two"));
         assert!(client
             .try_mint(&minter, &metadata_hash, &String::from_str(&env, "three"))
             .is_err());
         assert_eq!(client.total_supply(), 2u64);
 
-        assert!(client
-            .try_set_max_supply(&admin, &Some(3u64))
-            .is_err());
+        assert!(client.try_set_max_supply(&admin, &Some(3u64)).is_err());
         assert!(client
             .try_set_max_supply(&admin, &Option::<u64>::None)
             .is_err());
@@ -1146,16 +1132,8 @@ mod tests {
         client.set_max_supply(&admin, &Some(2u64));
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[12u8; 32]);
-        let first = client.mint(
-            &minter,
-            &metadata_hash,
-            &String::from_str(&env, "first"),
-        );
-        client.mint(
-            &minter,
-            &metadata_hash,
-            &String::from_str(&env, "second"),
-        );
+        let first = client.mint(&minter, &metadata_hash, &String::from_str(&env, "first"));
+        client.mint(&minter, &metadata_hash, &String::from_str(&env, "second"));
         assert!(client
             .try_mint(&minter, &metadata_hash, &String::from_str(&env, "blocked"))
             .is_err());
@@ -1163,11 +1141,7 @@ mod tests {
         client.burn(&minter, &first);
         assert_eq!(client.total_supply(), 1u64);
 
-        let third = client.mint(
-            &minter,
-            &metadata_hash,
-            &String::from_str(&env, "third"),
-        );
+        let third = client.mint(&minter, &metadata_hash, &String::from_str(&env, "third"));
         assert_eq!(third, 3u64);
         assert_eq!(client.total_supply(), 2u64);
         assert!(client
@@ -1194,7 +1168,10 @@ mod tests {
 
         assert_eq!(client.name(), String::from_str(&env, "Knight Heroes"));
         assert_eq!(client.symbol(), String::from_str(&env, "KNH"));
-        assert_eq!(client.base_uri(), String::from_str(&env, "ipfs://collection/"));
+        assert_eq!(
+            client.base_uri(),
+            String::from_str(&env, "ipfs://collection/")
+        );
 
         let nft_id = client.mint(
             &minter,
@@ -1263,13 +1240,17 @@ mod tests {
         client.transfer_from(&spender, &owner, &buyer, &first);
         assert_eq!(client.owner_of(&first), buyer);
         assert_eq!(client.get_approved(&first), None);
-        assert!(client.try_transfer_from(&spender, &buyer, &owner, &first).is_err());
+        assert!(client
+            .try_transfer_from(&spender, &buyer, &owner, &first)
+            .is_err());
 
         env.ledger().set_sequence_number(100);
         client.approve(&owner, &spender, &second, &101);
         env.ledger().set_sequence_number(101);
         assert_eq!(client.get_approved(&second), None);
-        assert!(client.try_transfer_from(&spender, &owner, &buyer, &second).is_err());
+        assert!(client
+            .try_transfer_from(&spender, &owner, &buyer, &second)
+            .is_err());
     }
 
     #[test]
@@ -1291,18 +1272,24 @@ mod tests {
             &String::from_str(&env, "operator-managed"),
         );
 
-        assert!(client.try_set_approval_for_all(&owner, &owner, &true).is_err());
+        assert!(client
+            .try_set_approval_for_all(&owner, &owner, &true)
+            .is_err());
         client.set_approval_for_all(&owner, &operator, &true);
-        assert_eq!(client.is_approved_for_all(&owner, &operator), true);
+        assert!(client.is_approved_for_all(&owner, &operator));
 
         client.operator_transfer(&operator, &owner, &buyer, &nft_id);
         assert_eq!(client.owner_of(&nft_id), buyer);
-        assert!(client.try_operator_transfer(&operator, &owner, &buyer, &nft_id).is_err());
+        assert!(client
+            .try_operator_transfer(&operator, &owner, &buyer, &nft_id)
+            .is_err());
 
         client.set_approval_for_all(&buyer, &operator, &true);
         client.set_approval_for_all(&buyer, &operator, &false);
-        assert_eq!(client.is_approved_for_all(&buyer, &operator), false);
-        assert!(client.try_operator_transfer(&operator, &buyer, &owner, &nft_id).is_err());
+        assert!(!client.is_approved_for_all(&buyer, &operator));
+        assert!(client
+            .try_operator_transfer(&operator, &buyer, &owner, &nft_id)
+            .is_err());
     }
 
     #[test]

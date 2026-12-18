@@ -376,6 +376,17 @@ async fn is_jti_blacklisted(redis_pool: &Pool, jti: &str) -> bool {
     conn.exists(&key).await.unwrap_or(false)
 }
 
+// BE-205: usernames reserved from public registration.
+const RESERVED_USERNAMES: &[&str] = &[
+    "admin", "support", "system", "knightverse", "moderator",
+    "help", "root", "superuser", "staff", "official",
+];
+
+fn is_reserved_username(username: &str) -> bool {
+    let lower = username.to_lowercase();
+    RESERVED_USERNAMES.iter().any(|&r| r == lower)
+}
+
 /// Register a new user
 #[utoipa::path(
     post,
@@ -388,18 +399,6 @@ async fn is_jti_blacklisted(redis_pool: &Pool, jti: &str) -> bool {
     ),
     tag = "Authentication"
 )]
-
-// BE-205: usernames reserved from public registration.
-const RESERVED_USERNAMES: &[&str] = &[
-    "admin", "support", "system", "knightverse", "moderator",
-    "help", "root", "superuser", "staff", "official",
-];
-
-fn is_reserved_username(username: &str) -> bool {
-    let lower = username.to_lowercase();
-    RESERVED_USERNAMES.iter().any(|&r| r == lower)
-}
-
 #[post("/register")]
 pub async fn register(
     req: HttpRequest,
@@ -420,35 +419,23 @@ pub async fn register(
     // BE-205: reject reserved usernames
     if is_reserved_username(&username) {
         return HttpResponse::BadRequest().json(ErrorResponse {
-            message: format!("Username \"{}" is reserved and cannot be registered.", username),
+            message: format!("Username \"{}\" is reserved and cannot be registered.", username),
             code: "RESERVED_USERNAME".to_string(),
         });
     }
 
-    // BE-205: enforce case-insensitive uniqueness
+    // BE-205: enforce case-insensitive uniqueness with a single lower() lookup.
     let username_lower = username.to_lowercase();
-    let existing_lower = player::Entity::find()
-        .one(pool.replica())
-        .await
-        .ok()
-        .flatten()
-        .map(|_p| false); // placeholder; real check below
-    let _ = existing_lower;
-    // Use a raw ILIKE / lower() check via Sea-ORM custom condition
-    use sea_orm::sea_query::Expr;
-    let conflict = player::Entity::find()
-        .filter(
-            sea_orm::Condition::any()
-                .add(Expr::expr(Expr::col(player::Column::Username).into_simple_expr())
-                    .cast_as(sea_orm::sea_query::Alias::new("TEXT"))
-                    .into_condition()
-                )
-        )
-        .all(pool.replica())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .any(|p| p.username.to_lowercase() == username_lower);
+    let conflict = {
+        use sea_orm::sea_query::{Expr, Func};
+        player::Entity::find()
+            .filter(Expr::expr(Func::lower(Expr::col(player::Column::Username))).eq(username_lower))
+            .one(pool.replica())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    };
     if conflict {
         return HttpResponse::Conflict().json(ErrorResponse {
             message: "A player with that username already exists (case-insensitive).".to_string(),
@@ -582,6 +569,15 @@ pub async fn register(
     response
 }
 
+/// BE-203: Maximum consecutive login failures before temporary lockout.
+const MAX_FAILED_LOGINS: u64 = 5;
+/// BE-203: How long (seconds) a locked account must wait.
+const LOCKOUT_DURATION_SECS: u64 = 15 * 60; // 15 minutes
+/// BE-203: Redis key holding the failed-attempt counter for a username.
+fn login_fail_key(username: &str) -> String {
+    format!("login_fail:{}", username.to_lowercase())
+}
+
 /// Login with credentials — player lookup goes to replica; token write goes to primary.
 #[utoipa::path(
     post,
@@ -594,15 +590,6 @@ pub async fn register(
     ),
     tag = "Authentication"
 )]
-/// BE-203: Maximum consecutive login failures before temporary lockout.
-const MAX_FAILED_LOGINS: u64 = 5;
-/// BE-203: How long (seconds) a locked account must wait.
-const LOCKOUT_DURATION_SECS: u64 = 15 * 60; // 15 minutes
-/// BE-203: Redis key holding the failed-attempt counter for a username.
-fn login_fail_key(username: &str) -> String {
-    format!("login_fail:{}", username.to_lowercase())
-}
-
 #[post("/login")]
 pub async fn login(
     req: HttpRequest,

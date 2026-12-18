@@ -113,6 +113,16 @@ pub async fn create_player(pool: &DbPool, username: &str, password: &str) -> Tes
     }
 }
 
+/// Redis pool for handlers that need one (login's lockout counter, BE-203).
+/// Uses `REDIS_URL` when set (CI runs a Redis service); otherwise a closed
+/// port, which login treats as "no lockout data".
+pub fn redis_pool() -> web::Data<deadpool_redis::Pool> {
+    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:1".to_string());
+    web::Data::new(
+        matchmaking::redis::create_redis_pool(&url).expect("pool construction does not connect"),
+    )
+}
+
 /// Log a player in through the real `POST /v1/auth/login` handler and return
 /// the access token.
 ///
@@ -128,6 +138,7 @@ pub async fn login(pool: &DbPool, player: &TestPlayer) -> String {
                 TEST_JWT_SECRET.to_string(),
                 3600,
             )))
+            .app_data(redis_pool())
             .service(web::scope("/v1/auth").service(api::auth::login)),
     )
     .await;
@@ -169,6 +180,7 @@ pub async fn login_status(pool: &DbPool, username: &str, password: &str) -> acti
                 TEST_JWT_SECRET.to_string(),
                 3600,
             )))
+            .app_data(redis_pool())
             .service(web::scope("/v1/auth").service(api::auth::login)),
     )
     .await;

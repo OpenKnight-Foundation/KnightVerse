@@ -321,12 +321,7 @@ fn test_replace_unresponsive_arbiter_before_voting() {
     dispute_default_escrow(&ctx, match_id);
 
     let replacement = ctx.outsider.clone();
-    client(&ctx).replace_arbiter(
-        &match_id,
-        &ctx.admin,
-        &ctx.arbiter_2,
-        &replacement,
-    );
+    client(&ctx).replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_2, &replacement);
 
     let escrow = client(&ctx).get_escrow(&match_id).unwrap();
     assert_eq!(escrow.arbiter_2, replacement);
@@ -339,10 +334,7 @@ fn test_replace_unresponsive_arbiter_before_voting() {
         client(&ctx).get_vote(&match_id, &replacement),
         Some(VoteChoice::PlayerA)
     );
-    assert_eq!(
-        client(&ctx).get_escrow(&match_id).unwrap().votes_for_a,
-        1
-    );
+    assert_eq!(client(&ctx).get_escrow(&match_id).unwrap().votes_for_a, 1);
 }
 
 #[test]
@@ -457,11 +449,11 @@ fn test_admin_fast_path_settle_waits_for_challenge_window() {
     assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
     let escrow = client(&ctx).get_escrow(&match_id).unwrap();
     assert_eq!(escrow.status, EscrowStatus::PendingPayout);
-    assert_eq!(escrow.pending_winner, PendingWinner::Winner(ctx.player_b.clone()));
     assert_eq!(
-        escrow.claimable_at,
-        START_TS + SETTLEMENT_CHALLENGE_SECS
+        escrow.pending_winner,
+        PendingWinner::Winner(ctx.player_b.clone())
     );
+    assert_eq!(escrow.claimable_at, START_TS + SETTLEMENT_CHALLENGE_SECS);
     assert!(client(&ctx).try_release_payout(&match_id).is_err());
 
     ctx.env
@@ -788,6 +780,16 @@ fn test_events_emitted_across_dispute_lifecycle() {
 // FUNDING DEADLINE & SETTLEMENT CHALLENGE WINDOW
 // =============================================================================
 
+/// Number of events the escrow contract has emitted so far in this test.
+fn escrow_event_count(ctx: &TestContext) -> usize {
+    ctx.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, _, _)| *contract == ctx.contract_id)
+        .count()
+}
+
 #[test]
 fn test_cancel_half_funded_escrow_after_deadline() {
     let ctx = setup();
@@ -811,9 +813,11 @@ fn test_cancel_half_funded_escrow_after_deadline() {
         .try_cancel_unfunded(&match_id, &ctx.outsider)
         .is_err());
 
-    let before_cancel = ctx.env.events().all().len();
+    // Count only the escrow's own events: the refund also emits a token
+    // `transfer` event from the token contract.
+    let before_cancel = escrow_event_count(&ctx);
     client(&ctx).cancel_unfunded(&match_id, &ctx.admin);
-    assert_eq!(ctx.env.events().all().len(), before_cancel + 1);
+    assert_eq!(escrow_event_count(&ctx), before_cancel + 1);
 
     assert_eq!(balance_of(&ctx, &ctx.player_a), STAKE);
     assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
@@ -853,10 +857,7 @@ fn test_dispute_during_settlement_window_blocks_payout() {
     fund_default_escrow(&ctx, match_id);
 
     client(&ctx).settle_match(&match_id, &ctx.admin, &ctx.player_b);
-    let claimable_at = client(&ctx)
-        .get_escrow(&match_id)
-        .unwrap()
-        .claimable_at;
+    let claimable_at = client(&ctx).get_escrow(&match_id).unwrap().claimable_at;
 
     ctx.env.ledger().set_timestamp(START_TS + 1);
     client(&ctx).dispute_match(&match_id, &ctx.player_a, &evidence_hash(&ctx.env));

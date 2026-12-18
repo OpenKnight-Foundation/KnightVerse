@@ -168,6 +168,11 @@ mod tests {
             ai_rate_limit_burst: 4,
             redis_ai_rate_limit: 10,
             redis_ai_rate_limit_window: 60,
+            database_url: "postgres://localhost/test".to_string(),
+            redis_url: "redis://127.0.0.1:6379".to_string(),
+            server_addr: "127.0.0.1:8080".parse().unwrap(),
+            workers: 1,
+            allowed_origins: Vec::new(),
         }
     }
 

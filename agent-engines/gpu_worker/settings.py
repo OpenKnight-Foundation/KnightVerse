@@ -50,17 +50,17 @@ class Settings(BaseSettings):
         description="Generic engine binary override for any backend",
     )
     lc0_path: str = Field(
-        default="lc0",
+        default="/usr/local/bin/lc0",
         alias="LC0_PATH",
         description="Leela Chess Zero binary path",
     )
     stockfish_path: str = Field(
-        default="stockfish",
+        default="/usr/local/bin/stockfish",
         alias="STOCKFISH_PATH",
         description="Stockfish binary path",
     )
     berserk_path: str = Field(
-        default="stockfish",
+        default="/usr/local/bin/stockfish",
         alias="BERSERK_PATH",
         description="Berserk ensemble engine binary path",
     )

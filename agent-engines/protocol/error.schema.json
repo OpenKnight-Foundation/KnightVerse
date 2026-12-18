@@ -12,6 +12,7 @@
     }
   },
   "required": [
+    "version",
     "error"
   ],
   "title": "ErrorMessage",

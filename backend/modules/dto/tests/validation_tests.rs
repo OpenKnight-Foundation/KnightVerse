@@ -11,9 +11,14 @@ fn register_request_boundaries() {
         password: password.to_string(),
     };
 
-    assert!(register("abc", "user@example.com", "12345678").validate().is_ok());
-    assert!(register("ab", "user@example.com", "12345678").validate().is_err());
-    assert!(register("abc", "not-an-email", "12345678").validate().is_err());
+    // Passwords must be 10-128 characters (BE-204).
+    let ok_pw = "a".repeat(10);
+    assert!(register("abc", "user@example.com", &ok_pw).validate().is_ok());
+    assert!(register("abc", "user@example.com", &"a".repeat(9)).validate().is_err());
+    assert!(register("abc", "user@example.com", &"a".repeat(128)).validate().is_ok());
+    assert!(register("abc", "user@example.com", &"a".repeat(129)).validate().is_err());
+    assert!(register("ab", "user@example.com", &ok_pw).validate().is_err());
+    assert!(register("abc", "not-an-email", &ok_pw).validate().is_err());
     assert!(register("abc", "user@example.com", "short").validate().is_err());
 }
 

@@ -147,7 +147,9 @@ AGENT_WS_PORT=not-a-port python3 main.py
 # Configuration error: Invalid environment variable(s): AGENT_WS_PORT ...
 ```
 
-`ENGINE_PATH` overrides engine-specific paths (`LC0_PATH`, `STOCKFISH_PATH`, `BERSERK_PATH`) when set. `MAX_CONCURRENT_ANALYSES`, `REDIS_URL`, `REDIS_POOL_SIZE`, and `KNIGHTVERSE_ANOMALY_WEBHOOK_*` are also loaded through `Settings`.
+`ENGINE_PATH` overrides engine-specific paths (`LC0_PATH`, `STOCKFISH_PATH`, `BERSERK_PATH`) when set. `MAX_CONCURRENT_ANALYSES`, `REDIS_URL`, `REDIS_POOL_SIZE`, and `KNIGHTVERSE_ANOMALY_WEBHOOK_*` are also loaded through `Settings`. So are `ENVIRONMENT`, `AGENT_ENGINE_TOKEN` and `AGENT_WS_MAX_CONCURRENT_REQUESTS`, described below.
+
+For local runs without a token, set `ENVIRONMENT=development`; the default is `production`, which requires `AGENT_ENGINE_TOKEN`.
 
 ### WebSocket Protocol
 
@@ -178,6 +180,52 @@ Compatibility rules:
 - A message with any other version receives an `error` response and is not processed.
 - Versions `1.x` may add optional fields but must not remove or change existing fields.
 - Removing fields, changing field types, or changing message semantics requires major version `2.0`.
+
+### Authentication (`AGENT_ENGINE_TOKEN`)
+
+Every WebSocket client must present the shared secret from `AGENT_ENGINE_TOKEN` on the handshake, as an HTTP header:
+
+```
+Authorization: Bearer <AGENT_ENGINE_TOKEN>
+```
+
+- A connection with a missing, malformed or wrong credential is closed with code `1008` (policy violation) before any message is read. The attempt is logged with the connection id, remote address and reason, never the token.
+- The token is read only from the `Authorization` header. A token in the URL query string is ignored, so it can't leak into proxy or access logs.
+- `ENVIRONMENT` selects the mode. It defaults to `production`, where the service refuses to start without a token. With `ENVIRONMENT=development` a configured token is still enforced; only an empty token disables authentication, and a warning is logged at startup.
+- Tokens must be at least 16 characters. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+How the backend passes it: give the backend and agent-engines the same `AGENT_ENGINE_TOKEN` from your secret store, and have the backend add the header when it opens its connection. For example, with Python `websockets`:
+
+```python
+from websockets.asyncio.client import connect
+
+async with connect(
+    "ws://agent-engines:8765/",
+    additional_headers={"Authorization": f"Bearer {token}"},
+) as ws:
+    ...
+```
+
+Browsers can't set custom headers on a WebSocket, so in production the browser must go through the backend rather than connect to this port directly.
+
+### Concurrent requests per connection
+
+Each `analysis` and `nl_request` runs as its own task, so a slow analysis does not hold up faster ones sent later on the same connection. Results are sent as they finish, each tagged with its request id: `payload.request_id` on `analysis_complete`, or `request_id` on an `error` for that request. Clients must match responses by id rather than by order.
+
+`AGENT_WS_MAX_CONCURRENT_REQUESTS` (default `4`) caps the requests in flight per connection. Once the cap is reached, the server stops reading from that connection until a request finishes, which applies backpressure to the client. When a connection closes, its unfinished requests are cancelled.
+
+### Health and readiness probes
+
+Plain HTTP `GET` endpoints are served on the WebSocket port (`AGENT_WS_PORT`) and need no credential:
+
+| Path | `200` | `503` |
+|------|-------|-------|
+| `/healthz` | The process is up and serving | n/a |
+| `/readyz` | The worker pool has started and at least one engine can take work | Engines are still starting, or every worker is in error, offline or shutting down |
+
+The server binds before the engines start, so `/healthz` answers at once while `/readyz` stays `503` until the pool is ready. It goes back to `503` as soon as shutdown begins. Neither probe runs an engine analysis; they only inspect worker state.
+
+The Docker image's `HEALTHCHECK` polls `/readyz`. For Kubernetes, use `/healthz` as the liveness probe and `/readyz` as the readiness probe.
 
 ## Usage
 

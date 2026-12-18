@@ -118,6 +118,9 @@ class NLCompleteMessage(Versioned):
 
 class ErrorMessage(Versioned):
     error: str
+    # Set when the error belongs to a specific analysis request, so clients
+    # with several requests in flight on one connection can match it up.
+    request_id: str | None = None
 
 
 class NLErrorMessage(Versioned):

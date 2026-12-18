@@ -21,6 +21,8 @@
 //! | `import_game`     | primary     | INSERT                          |
 //! | `complete_game`   | primary     | transaction (UPDATE × 2)        |
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chess::pgn::ValidatedGame;
 use chess::{RatingConfig, RatingService, TimeControlCategory};
@@ -786,6 +788,7 @@ impl GameService {
 // =============================================================================
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use chrono::FixedOffset;

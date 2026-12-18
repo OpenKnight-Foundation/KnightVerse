@@ -1,3 +1,5 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use actix_web::web;
 use chrono::Utc;
 use deadpool_redis::Pool;
@@ -911,6 +913,7 @@ pub fn get_matchmaking_service(redis_pool: Pool) -> web::Data<MatchmakingService
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

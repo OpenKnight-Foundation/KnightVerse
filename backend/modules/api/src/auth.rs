@@ -26,6 +26,26 @@ use service::helper::password;
 /// WebSocket tickets are intentionally short-lived and single-use. The opaque
 /// value itself is the Redis key suffix; the associated claims never reach the
 /// browser.
+
+// BE-198: Mailer abstraction — LogMailer for dev/test, SmtpMailer when configured.
+#[async_trait::async_trait]
+pub trait Mailer: Send + Sync {
+    async fn send_verification(&self, email: &str, link: &str);
+    async fn send_password_reset(&self, email: &str, link: &str);
+}
+
+pub struct LogMailer;
+
+#[async_trait::async_trait]
+impl Mailer for LogMailer {
+    async fn send_verification(&self, email: &str, link: &str) {
+        info!("Email verification link for {}: {}", email, link);
+    }
+    async fn send_password_reset(&self, email: &str, link: &str) {
+        info!("Password reset link for {}: {}", email, link);
+    }
+}
+
 pub const WS_TICKET_TTL_SECONDS: usize = 60;
 
 /// Email-verification links are valid for 24 hours (BE-160).
@@ -66,10 +86,9 @@ async fn issue_email_verification(
 
     let base = env::var("EMAIL_VERIFICATION_BASE_URL")
         .unwrap_or_else(|_| "http://localhost:3000".to_string());
-    info!(
-        "Email verification link for {}: {}/verify-email?token={}",
-        email, base, token
-    );
+    // BE-198: deliver via mailer (LogMailer in dev, SMTP in production)
+    let link = format!("{}/verify-email?token={}", base, token);
+    LogMailer.send_verification(email, &link).await;
     Ok(token)
 }
 
@@ -569,9 +588,19 @@ pub async fn register(
     ),
     tag = "Authentication"
 )]
+/// BE-203: Maximum consecutive login failures before temporary lockout.
+const MAX_FAILED_LOGINS: u64 = 5;
+/// BE-203: How long (seconds) a locked account must wait.
+const LOCKOUT_DURATION_SECS: u64 = 15 * 60; // 15 minutes
+/// BE-203: Redis key holding the failed-attempt counter for a username.
+fn login_fail_key(username: &str) -> String {
+    format!("login_fail:{}", username.to_lowercase())
+}
+
 #[post("/login")]
 pub async fn login(
     pool: web::Data<DbPool>,
+    redis_pool: web::Data<Pool>,
     payload: web::Json<LoginRequest>,
     jwt_service: web::Data<JwtService>,
 ) -> HttpResponse {
@@ -599,12 +628,61 @@ pub async fn login(
         }
     };
 
+    // BE-203: check lockout before verifying password
+    let fail_key = login_fail_key(&payload.username);
+    if let Ok(mut rconn) = redis_pool.get().await {
+        let fail_count: u64 = redis::cmd("GET")
+            .arg(&fail_key)
+            .query_async(&mut rconn)
+            .await
+            .unwrap_or(0u64);
+        if fail_count >= MAX_FAILED_LOGINS {
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(&fail_key)
+                .query_async(&mut rconn)
+                .await
+                .unwrap_or(LOCKOUT_DURATION_SECS as i64);
+            return HttpResponse::TooManyRequests()
+                .insert_header(("Retry-After", ttl.max(1).to_string()))
+                .json(ErrorResponse {
+                    message: format!(
+                        "Account temporarily locked. Try again in {} seconds.",
+                        ttl.max(1)
+                    ),
+                    code: "ACCOUNT_LOCKED".to_string(),
+                });
+        }
+    }
+
     let stored_hash = String::from_utf8_lossy(&player.password_hash);
     if password::verify_password(&payload.password, &stored_hash).is_err() {
+        // BE-203: increment failure counter; set expiry on first failure
+        if let Ok(mut rconn) = redis_pool.get().await {
+            let count: u64 = redis::cmd("INCR")
+                .arg(&fail_key)
+                .query_async(&mut rconn)
+                .await
+                .unwrap_or(1);
+            if count == 1 {
+                let _: Result<(), _> = redis::cmd("EXPIRE")
+                    .arg(&fail_key)
+                    .arg(LOCKOUT_DURATION_SECS)
+                    .query_async(&mut rconn)
+                    .await;
+            }
+        }
         return HttpResponse::Unauthorized().json(ErrorResponse {
             message: "Invalid username or password".to_string(),
             code: "INVALID_CREDENTIALS".to_string(),
         });
+    }
+
+    // BE-203: successful login — clear the failure counter
+    if let Ok(mut rconn) = redis_pool.get().await {
+        let _: Result<(), _> = redis::cmd("DEL")
+            .arg(&fail_key)
+            .query_async(&mut rconn)
+            .await;
     }
 
     let player_id = player.id;

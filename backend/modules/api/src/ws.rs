@@ -569,6 +569,8 @@ pub struct WsSession {
     pub black_time_ms: u64,
     pub last_move_ms: u64,
     pub clocks_initialized: bool,
+    /// BE-201: per-connection client frame token bucket.
+    pub session_limiter: crate::rate_limiter::SessionRateLimiter,
 }
 
 impl WsSession {
@@ -711,6 +713,36 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                 self.hb = std::time::Instant::now();
             }
             Ok(ws::Message::Text(text)) => {
+                // BE-201: enforce per-connection client frame budget.
+                // Heartbeat pongs are excluded (they are ws::Message::Pong, not Text).
+                use crate::rate_limiter::{FrameDecision, DropReason};
+                match self.session_limiter.check(std::time::Instant::now()) {
+                    FrameDecision::Accept => {}
+                    FrameDecision::Dropped(DropReason::RateExceeded) => {
+                        let _ = ctx.address().try_send(WsMessage::Error {
+                            code: 429,
+                            message: "Message rate limit exceeded".to_string(),
+                        });
+                        return;
+                    }
+                    FrameDecision::InCooldown { retry_after_secs } => {
+                        let _ = ctx.address().try_send(WsMessage::Error {
+                            code: 429,
+                            message: format!(
+                                "Connection throttled. Retry after {}s",
+                                retry_after_secs
+                            ),
+                        });
+                        ctx.close(Some(ws::CloseReason {
+                            code: ws::CloseCode::Policy,
+                            description: Some("message rate limit exceeded".to_string()),
+                        }));
+                        ctx.stop();
+                        return;
+                    }
+                    FrameDecision::Dropped(_) => return,
+                }
+
                 let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) else {
                     return;
                 };
@@ -1150,6 +1182,11 @@ pub async fn ws_route(
     let game_id = req.match_info().get("game_id").unwrap_or("").to_string();
     let session_id = Uuid::new_v4().to_string();
 
+    // BE-200: cap frame and message size to 16 KiB — well above the largest
+    // legitimate chess message (full board sync) and far below the default
+    // that would let a client allocate unbounded server memory.
+    const MAX_WS_FRAME_SIZE: usize = 16 * 1024; // 16 KiB
+
     ws::start(
         WsSession {
             game_id,
@@ -1170,9 +1207,12 @@ pub async fn ws_route(
             black_time_ms: 0,
             last_move_ms: 0,
             clocks_initialized: false,
+            session_limiter: crate::rate_limiter::SessionRateLimiter::new(
+                crate::rate_limiter::SessionRateLimitConfig::default(),
+            ),
         },
         &req,
-        stream,
+        stream.limit(MAX_WS_FRAME_SIZE),
     )
 }
 

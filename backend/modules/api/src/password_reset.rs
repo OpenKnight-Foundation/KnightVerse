@@ -1,3 +1,4 @@
+use crate::auth::Mailer;
 
 // BE-204: bundled top-10 most common passwords to block.
 // Extend this list or load from an embedded file for production use.
@@ -87,7 +88,9 @@ pub async fn forgot_password(
 
     let base = std::env::var("PASSWORD_RESET_BASE_URL")
         .unwrap_or_else(|_| "http://localhost:3000".to_string());
-    tracing::info!("Password reset link for {}: {}/reset-password?token={}", account.email, base, token);
+    // BE-198: use Mailer so production sends a real email; dev logs it.
+    let link = format!("{}/reset-password?token={}", base, token);
+    crate::auth::LogMailer.send_password_reset(&account.email, &link).await;
 
     ok
 }

@@ -160,15 +160,17 @@ where
 
             // If over the limit, return 429
             if count > requests_per_window {
+                let retry_after = ttl.max(1);
                 let response = HttpResponse::TooManyRequests()
+                    .insert_header(("Retry-After", retry_after.to_string()))
                     .insert_header(("X-RateLimit-Limit", requests_per_window.to_string()))
                     .insert_header(("X-RateLimit-Remaining", "0"))
                     .insert_header(("X-RateLimit-Reset", ttl.max(0).to_string()))
                     .json(serde_json::json!({
                         "error": "Rate limit exceeded",
                         "message": format!(
-                            "Too many requests. Limit: {} requests per {} seconds",
-                            requests_per_window, window_seconds
+                            "Too many requests. Limit: {} requests per {} seconds. Retry after {} seconds.",
+                            requests_per_window, window_seconds, retry_after
                         ),
                         "code": "RATE_LIMIT_EXCEEDED"
                     }));

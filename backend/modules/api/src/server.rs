@@ -558,7 +558,43 @@ pub async fn main() -> std::io::Result<()> {
             )
     };
 
-    let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
+    // BE-199: purge expired refresh, verification and reset tokens on startup
+    // then every hour so stale rows don't accumulate indefinitely.
+    {
+        let purge_pool = (*db_pool).clone();
+        let purge_redis = redis_pool.clone();
+        tokio::spawn(async move {
+            loop {
+                // Expired refresh tokens (DB)
+                if let Ok(db) = purge_pool.try_primary() {
+                    let _ = sea_orm::Statement::from_string(
+                        sea_orm::DatabaseBackend::Postgres,
+                        "DELETE FROM refresh_token WHERE expires_at < NOW()".to_owned(),
+                    );
+                    let _ = purge_pool.primary()
+                        .execute(sea_orm::Statement::from_string(
+                            sea_orm::DatabaseBackend::Postgres,
+                            "DELETE FROM refresh_token WHERE expires_at < NOW()".to_owned(),
+                        ))
+                        .await;
+                    // Expired password-reset tokens (DB)
+                    let _ = purge_pool.primary()
+                        .execute(sea_orm::Statement::from_string(
+                            sea_orm::DatabaseBackend::Postgres,
+                            "DELETE FROM password_reset_token WHERE expires_at < NOW()".to_owned(),
+                        ))
+                        .await;
+                    let _ = db; // silence unused warning
+                }
+                // Expired email-verification tokens are auto-removed by Redis TTL.
+                // Sleep one hour before the next sweep.
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+        tracing::info!("Token purge background task started (interval: 1h)");
+    }
+
+        let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
 
     if let Ok(workers_str) = env::var("WORKERS") {
         if let Ok(workers) = workers_str.parse::<usize>() {

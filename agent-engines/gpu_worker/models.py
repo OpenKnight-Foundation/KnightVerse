@@ -3,11 +3,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 import uuid
-from typing import Optional, List
+from typing import ClassVar, Optional, List
 
 import chess
 from pydantic import BaseModel, Field, field_validator
 from gpu_worker.tablebase_prober import WdlResult
+
+
+def _validate_fen(value: str) -> str:
+    "Validate a FEN string using python-chess."
+
+    normalized = value.strip()
+    try:
+        chess.Board(normalized)
+    except ValueError as exc:
+        raise ValueError(f"invalid FEN: {exc}") from exc
+    return normalized
 
 
 class AnalysisRequest(BaseModel):
@@ -31,12 +42,7 @@ class AnalysisRequest(BaseModel):
     def validate_fen(cls, value: str) -> str:
         "Validate FEN strings using python-chess."
 
-        normalized = value.strip()
-        try:
-            chess.Board(normalized)
-        except ValueError as exc:
-            raise ValueError(f"invalid FEN: {exc}") from exc
-        return normalized
+        return _validate_fen(value)
 
     @field_validator("actor_id", "session_id", "ip_hash", "device_hash")
     @classmethod
@@ -52,11 +58,30 @@ class AnalysisRequest(BaseModel):
 class FullGameAnalysisRequest(BaseModel):
     "Request payload for a full game analysis."
 
+    MAX_POSITIONS: ClassVar[int] = 600
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     fens: list[str]
     depth: Optional[int] = Field(default=None, ge=1)
     time_limit_ms: Optional[int] = Field(default=None, ge=1)
     priority: int = 0
+
+    @field_validator("fens")
+    @classmethod
+    def validate_fens(cls, values: list[str]) -> list[str]:
+        "Validate every FEN and name the first bad position."
+
+        if len(values) > cls.MAX_POSITIONS:
+            raise ValueError(
+                f"too many positions: {len(values)} exceeds maximum {cls.MAX_POSITIONS}"
+            )
+        validated: list[str] = []
+        for index, value in enumerate(values):
+            try:
+                validated.append(_validate_fen(value))
+            except ValueError as exc:
+                raise ValueError(f"invalid FEN at index {index}: {exc}") from exc
+        return validated
 
 
 class FullGameAnalysisResult(BaseModel):
@@ -64,6 +89,17 @@ class FullGameAnalysisResult(BaseModel):
 
     request_id: str
     results: list[AnalysisResult]
+
+
+class EngineProvenance(BaseModel):
+    "Reproducibility metadata describing the engine that produced a result."
+
+    engine_name: str
+    engine_version: Optional[str] = None
+    weights_hash: Optional[str] = None
+    effective_depth: Optional[int] = None
+    nodes_searched: Optional[int] = None
+    time_ms: Optional[int] = None
 
 
 class AnalysisResult(BaseModel):
@@ -80,6 +116,9 @@ class AnalysisResult(BaseModel):
     is_book_move: bool = False
     is_tablebase_move: bool = False
     wdl_result: Optional["WdlResult"] = None  # type: ignore[name-defined]
+    provenance: EngineProvenance = Field(
+        default_factory=lambda: EngineProvenance(engine_name="unknown")
+    )
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -90,6 +129,7 @@ class WorkerStatus(str, Enum):
     IDLE = "idle"
     BUSY = "busy"
     ERROR = "error"
+    OFFLINE = "offline"
     SHUTTING_DOWN = "shutting_down"
 
 

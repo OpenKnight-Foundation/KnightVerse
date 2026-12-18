@@ -19,6 +19,7 @@ pub struct AINFTMetadata {
 // Contract storage keys
 const ADMIN: Symbol = symbol_short!("ADMIN");
 const NFT_COUNTER: Symbol = symbol_short!("NFT_CNT");
+const LIVE_SUPPLY: Symbol = symbol_short!("LIVE_SUP");
 const NFT_OWNERS: Symbol = symbol_short!("OWNERS");
 const NFT_METADATA: Symbol = symbol_short!("METADATA");
 const MINTER_REGISTRY: Symbol = symbol_short!("MINTER");
@@ -26,6 +27,8 @@ const MINTER_REGISTRY: Symbol = symbol_short!("MINTER");
 const METADATA_VERSION: Symbol = symbol_short!("META_VER");
 // Pausable extension (SC-11)
 const PAUSED: Symbol = symbol_short!("PAUSED");
+// Optional supply cap (SC-137)
+const MAX_SUPPLY: Symbol = symbol_short!("MAX_SUP");
 
 // Contract errors
 #[contracterror]
@@ -47,6 +50,14 @@ pub enum ContractError {
     AlreadyPaused = 10,
     /// Contract is not currently paused
     NotPaused = 11,
+    /// A transfer must change the token owner
+    SelfTransferNotAllowed = 12,
+    /// Tokens cannot be transferred to the contract itself
+    TransferToContract = 13,
+    /// Minting would exceed the configured maximum supply
+    MaxSupplyReached = 14,
+    /// An already configured maximum supply cannot be raised or removed
+    MaxSupplyCannotIncrease = 15,
 }
 
 #[contract]
@@ -62,6 +73,7 @@ impl AINFTContract {
         admin.require_auth();
         env.storage().instance().set(&ADMIN, &admin);
         env.storage().instance().set(&NFT_COUNTER, &0u64);
+        env.storage().instance().set(&LIVE_SUPPLY, &0u64);
     }
 
     /// Get the current admin
@@ -119,16 +131,33 @@ impl AINFTContract {
         minter: Address,
         metadata_hash: BytesN<32>,
         personality_traits: String,
-    ) -> u64 {
+    ) -> Result<u64, ContractError> {
         Self::check_not_paused(&env);
         let admin = Self::admin(env.clone());
         admin.require_auth();
         minter.require_auth();
 
-        // Increment NFT counter
-        let mut nft_counter: u64 = env.storage().instance().get(&NFT_COUNTER).unwrap_or(0);
-        nft_counter += 1;
+        // Enforce the optional supply cap before allocating an id. Burned
+        // tokens leave the live supply, so they free capacity under the cap.
+        let current_supply: u64 = env.storage().instance().get(&LIVE_SUPPLY).unwrap_or(0);
+        if let Some(limit) = Self::max_supply(env.clone()) {
+            if current_supply >= limit {
+                return Err(ContractError::MaxSupplyReached);
+            }
+        }
+
+        // NFT ids are monotonic; live supply is tracked separately so burns
+        // never cause a later mint to reuse an existing token id.
+        let nft_counter: u64 = env
+            .storage()
+            .instance()
+            .get(&NFT_COUNTER)
+            .unwrap_or(0)
+            + 1;
         env.storage().instance().set(&NFT_COUNTER, &nft_counter);
+        env.storage()
+            .instance()
+            .set(&LIVE_SUPPLY, &(current_supply + 1));
 
         // Create NFT metadata
         let nft = AINFTMetadata {
@@ -175,7 +204,7 @@ impl AINFTContract {
             (nft_counter, minter, metadata_hash),
         );
 
-        nft_counter
+        Ok(nft_counter)
     }
 
     /// Transfer NFT from current owner to a new owner
@@ -189,6 +218,13 @@ impl AINFTContract {
 
         let current_owner = owners.get(nft_id).ok_or(ContractError::NFTNotFound)?;
         current_owner.require_auth();
+
+        if to == current_owner {
+            return Err(ContractError::SelfTransferNotAllowed);
+        }
+        if to == env.current_contract_address() {
+            return Err(ContractError::TransferToContract);
+        }
 
         // Update owner in NFT_OWNERS
         owners.set(nft_id, to.clone());
@@ -249,9 +285,51 @@ impl AINFTContract {
         nft_metadata.get(nft_id).ok_or(ContractError::NFTNotFound)
     }
 
-    /// Get total number of NFTs minted
+    /// Get total number of live NFTs
     pub fn total_supply(env: Env) -> u64 {
-        env.storage().instance().get(&NFT_COUNTER).unwrap_or(0)
+        env.storage().instance().get(&LIVE_SUPPLY).unwrap_or(0)
+    }
+
+    /// Get the optional maximum number of live NFTs that may exist.
+    pub fn max_supply(env: Env) -> Option<u64> {
+        env.storage().instance().get(&MAX_SUPPLY)
+    }
+
+    /// Configure the optional maximum supply. The cap may be set once and can
+    /// only be lowered afterwards; it can never be removed or raised.
+    pub fn set_max_supply(
+        env: Env,
+        caller: Address,
+        new_max_supply: Option<u64>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        if caller != Self::admin(env.clone()) {
+            return Err(ContractError::NotAdmin);
+        }
+        Self::check_not_paused(&env);
+
+        let current = Self::max_supply(env.clone());
+        match (current, new_max_supply) {
+            (None, Some(limit)) => {
+                env.storage().instance().set(&MAX_SUPPLY, &limit);
+            }
+            (Some(current_limit), Some(new_limit)) => {
+                if new_limit > current_limit {
+                    return Err(ContractError::MaxSupplyCannotIncrease);
+                }
+                env.storage().instance().set(&MAX_SUPPLY, &new_limit);
+            }
+            (Some(_), None) => {
+                return Err(ContractError::MaxSupplyCannotIncrease);
+            }
+            (None, None) => {}
+        }
+
+        env.events().publish(
+            (symbol_short!("ai_nft"), symbol_short!("maxsup")),
+            (caller, new_max_supply),
+        );
+        Ok(())
     }
 
     // ── Dynamic NFT Metadata (FE-10) ──────────────────────────────────────────
@@ -351,10 +429,10 @@ impl AINFTContract {
             .instance()
             .set(&MINTER_REGISTRY, &minter_registry);
 
-        // Decrement total supply
-        let supply: u64 = env.storage().instance().get(&NFT_COUNTER).unwrap_or(0);
+        // Decrement live supply; NFT ids are never reused.
+        let supply: u64 = env.storage().instance().get(&LIVE_SUPPLY).unwrap_or(0);
         if supply > 0 {
-            env.storage().instance().set(&NFT_COUNTER, &(supply - 1));
+            env.storage().instance().set(&LIVE_SUPPLY, &(supply - 1));
         }
 
         // Emit burn event
@@ -370,7 +448,7 @@ impl AINFTContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Events as _};
     use soroban_sdk::{Address, BytesN, Env};
 
     #[test]
@@ -392,7 +470,8 @@ mod tests {
         let personality = String::from_str(&env, "creative_artist_robot");
 
         // Mint NFT
-        let nft_id = client.mint(&minter, &metadata_hash, &personality);
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &personality);
         assert_eq!(nft_id, 1u64);
 
         // Verify owner
@@ -445,10 +524,12 @@ mod tests {
         let metadata_hash2: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
 
         // Mint first NFT
-        let nft_id1 = client.mint(&minter1, &metadata_hash1, &String::from_str(&env, "bot1"));
+        let nft_id1 = client
+            .mint(&minter1, &metadata_hash1, &String::from_str(&env, "bot1"));
 
         // Mint second NFT with different minter
-        let nft_id2 = client.mint(&minter2, &metadata_hash2, &String::from_str(&env, "bot2"));
+        let nft_id2 = client
+            .mint(&minter2, &metadata_hash2, &String::from_str(&env, "bot2"));
 
         assert_eq!(nft_id1, 1u64);
         assert_eq!(nft_id2, 2u64);
@@ -490,7 +571,8 @@ mod tests {
         let personality = String::from_str(&env, "philosophical_ai");
 
         // Mint with specific hash
-        let nft_id = client.mint(&minter, &metadata_hash, &personality);
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &personality);
 
         // Verify metadata hash is correctly stored and associated with minter
         let retrieved = client.metadata(&nft_id);
@@ -539,7 +621,8 @@ mod tests {
 
         // Mint while not yet paused
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
-        let nft_id = client.mint(&minter, &metadata_hash, &String::from_str(&env, "live_bot"));
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &String::from_str(&env, "live_bot"));
 
         // Pause and verify transfer is blocked
         client.pause(&admin);
@@ -571,7 +654,8 @@ mod tests {
         client.unpause(&admin);
 
         // Now mint succeeds
-        let nft_id = client.mint(&minter, &metadata_hash, &String::from_str(&env, "bot"));
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &String::from_str(&env, "bot"));
         assert_eq!(client.owner_of(&nft_id), minter);
 
         // And transfer succeeds
@@ -596,7 +680,8 @@ mod tests {
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[7u8; 32]);
         let personality = String::from_str(&env, "burnable_bot");
-        let nft_id = client.mint(&minter, &metadata_hash, &personality);
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &personality);
 
         assert_eq!(client.total_supply(), 1u64);
 
@@ -622,11 +707,12 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[8u8; 32]);
-        let nft_id = client.mint(
-            &minter,
-            &metadata_hash,
-            &String::from_str(&env, "protected_bot"),
-        );
+        let nft_id = client
+            .mint(
+                &minter,
+                &metadata_hash,
+                &String::from_str(&env, "protected_bot"),
+            );
 
         let result = client.try_burn(&attacker, &nft_id);
         assert!(
@@ -670,15 +756,125 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[9u8; 32]);
-        let nft_id = client.mint(
-            &minter,
-            &metadata_hash,
-            &String::from_str(&env, "pausable_bot"),
-        );
+        let nft_id = client
+            .mint(
+                &minter,
+                &metadata_hash,
+                &String::from_str(&env, "pausable_bot"),
+            );
 
         client.pause(&admin);
         let result = client.try_burn(&minter, &nft_id);
         assert!(result.is_err(), "burn should fail when paused");
+    }
+
+    #[test]
+    fn test_transfer_rejects_self_and_contract_recipients() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[10u8; 32]);
+        let nft_id = client
+            .mint(&minter, &metadata_hash, &String::from_str(&env, "safe_bot"));
+
+        let events_before = env.events().all().len();
+        assert!(client.try_transfer(&nft_id, &minter).is_err());
+        assert!(client.try_transfer(&nft_id, &contract_id).is_err());
+        assert_eq!(env.events().all().len(), events_before);
+        assert_eq!(client.owner_of(&nft_id), minter);
+    }
+
+    #[test]
+    fn test_max_supply_caps_mints_and_cannot_be_raised() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let outsider = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        assert_eq!(client.max_supply(), None);
+        assert!(client
+            .try_set_max_supply(&outsider, &Some(2u64))
+            .is_err());
+        client.set_max_supply(&admin, &Some(2u64));
+        assert_eq!(client.max_supply(), Some(2u64));
+
+        let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[11u8; 32]);
+        client
+            .mint(&minter, &metadata_hash, &String::from_str(&env, "one"));
+        client
+            .mint(&minter, &metadata_hash, &String::from_str(&env, "two"));
+        assert!(client
+            .try_mint(&minter, &metadata_hash, &String::from_str(&env, "three"))
+            .is_err());
+        assert_eq!(client.total_supply(), 2u64);
+
+        assert!(client
+            .try_set_max_supply(&admin, &Some(3u64))
+            .is_err());
+        assert!(client
+            .try_set_max_supply(&admin, &Option::<u64>::None)
+            .is_err());
+        client.set_max_supply(&admin, &Some(1u64));
+        assert_eq!(client.max_supply(), Some(1u64));
+        assert!(client
+            .try_mint(&minter, &metadata_hash, &String::from_str(&env, "four"))
+            .is_err());
+    }
+
+    #[test]
+    fn test_burn_frees_capacity_and_does_not_reuse_token_id() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+        client.set_max_supply(&admin, &Some(2u64));
+
+        let metadata_hash: BytesN<32> = BytesN::from_array(&env, &[12u8; 32]);
+        let first = client.mint(
+            &minter,
+            &metadata_hash,
+            &String::from_str(&env, "first"),
+        );
+        client.mint(
+            &minter,
+            &metadata_hash,
+            &String::from_str(&env, "second"),
+        );
+        assert!(client
+            .try_mint(&minter, &metadata_hash, &String::from_str(&env, "blocked"))
+            .is_err());
+
+        client.burn(&minter, &first);
+        assert_eq!(client.total_supply(), 1u64);
+
+        let third = client.mint(
+            &minter,
+            &metadata_hash,
+            &String::from_str(&env, "third"),
+        );
+        assert_eq!(third, 3u64);
+        assert_eq!(client.total_supply(), 2u64);
+        assert!(client
+            .try_mint(&minter, &metadata_hash, &String::from_str(&env, "blocked"))
+            .is_err());
     }
 }
 

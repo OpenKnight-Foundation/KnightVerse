@@ -116,7 +116,9 @@ async def test_disconnect_cancels_nl_tasks():
             await started.wait()
             import websockets
 
-            raise websockets.exceptions.ConnectionClosed(None, None)
+            from websockets.exceptions import ConnectionClosed
+
+            raise ConnectionClosed(None, None)
 
         async def send(self, data):
             self.sent.append(json.loads(data))

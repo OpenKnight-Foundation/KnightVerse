@@ -38,6 +38,7 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from websockets.exceptions import ConnectionClosed
 from gpu_worker.rate_limiter import RateLimiter
 
 from gpu_worker.logging_context import configure_logging, set_connection_id, set_request_id, clear_context_vars
@@ -224,7 +225,7 @@ class AgentEngineOrchestrator:
                         request_id=request_id,
                     )))
 
-        except websockets.exceptions.ConnectionClosed:
+        except ConnectionClosed:
             logger.info(f"WebSocket connection closed: {connection_id}")
         finally:
             # Cancel only this connection's NL tasks (AI-76).

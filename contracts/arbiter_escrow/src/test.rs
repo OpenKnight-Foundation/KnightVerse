@@ -859,7 +859,7 @@ fn test_dispute_during_settlement_window_blocks_payout() {
         .claimable_at;
 
     ctx.env.ledger().set_timestamp(START_TS + 1);
-    client(&ctx).dispute_match(&match_id, &ctx.player_a);
+    client(&ctx).dispute_match(&match_id, &ctx.player_a, &evidence_hash(&ctx.env));
 
     let escrow = client(&ctx).get_escrow(&match_id).unwrap();
     assert_eq!(escrow.status, EscrowStatus::Disputed);

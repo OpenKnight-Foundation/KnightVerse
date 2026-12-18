@@ -154,6 +154,7 @@
     },
     "type": {
       "const": "analysis",
+      "default": "analysis",
       "title": "Type",
       "type": "string"
     },
@@ -162,7 +163,6 @@
     }
   },
   "required": [
-    "type",
     "payload"
   ],
   "title": "AnalysisMessage",

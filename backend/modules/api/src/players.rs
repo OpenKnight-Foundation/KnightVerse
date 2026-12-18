@@ -405,16 +405,15 @@ pub async fn search_players(
     }
     let limit = query.limit.min(50);
 
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryLimit, QueryOrder};
+    use sea_orm::sea_query::{Expr, Func};
+    use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
     use db_entity::player;
 
-    let pattern = format!("{}%", q.to_lowercase());
+    // Escape LIKE wildcards so `%` / `_` in the query match literally.
+    let escaped = q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = format!("{}%", escaped);
     let results = player::Entity::find()
-        .filter(
-            sea_orm::Condition::any()
-                .add(sea_orm::sea_query::Expr::col(player::Column::Username)
-                    .ilike(&pattern))
-        )
+        .filter(Expr::expr(Func::lower(Expr::col(player::Column::Username))).like(pattern))
         .order_by_asc(player::Column::Username)
         .limit(limit)
         .all(pool.replica())

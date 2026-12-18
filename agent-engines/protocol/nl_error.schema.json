@@ -35,6 +35,7 @@
     },
     "type": {
       "const": "nl_error",
+      "default": "nl_error",
       "title": "Type",
       "type": "string"
     },
@@ -43,6 +44,7 @@
     }
   },
   "required": [
+    "version",
     "type",
     "payload"
   ],

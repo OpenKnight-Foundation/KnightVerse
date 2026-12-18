@@ -69,6 +69,7 @@
     },
     "type": {
       "const": "nl_request",
+      "default": "nl_request",
       "title": "Type",
       "type": "string"
     },
@@ -77,7 +78,6 @@
     }
   },
   "required": [
-    "type",
     "payload"
   ],
   "title": "NLRequestMessage",

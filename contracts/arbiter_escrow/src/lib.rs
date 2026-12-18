@@ -281,10 +281,8 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::FundingWindow, &funding_window_secs);
-        env.events().publish(
-            (symbol_short!("fund_cfg"),),
-            (admin, funding_window_secs),
-        );
+        env.events()
+            .publish((symbol_short!("fund_cfg"),), (admin, funding_window_secs));
     }
 
     /// Default funding window used for new escrows, in seconds.
@@ -642,13 +640,7 @@ impl ArbiterEscrowContract {
     /// Admin-only. The outgoing arbiter must not have voted yet, and the
     /// arbitration deadline must not have passed. The deadline is never
     /// extended by this operation.
-    pub fn replace_arbiter(
-        env: Env,
-        match_id: u64,
-        admin: Address,
-        old: Address,
-        new: Address,
-    ) {
+    pub fn replace_arbiter(env: Env, match_id: u64, admin: Address, old: Address, new: Address) {
         admin.require_auth();
         Self::check_admin(&env, &admin);
 

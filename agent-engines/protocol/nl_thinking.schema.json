@@ -40,6 +40,7 @@
     },
     "type": {
       "const": "nl_thinking",
+      "default": "nl_thinking",
       "title": "Type",
       "type": "string"
     },
@@ -48,6 +49,7 @@
     }
   },
   "required": [
+    "version",
     "type",
     "payload"
   ],

@@ -7,7 +7,7 @@ use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use chrono::Utc;
 use db::DbPool;
 use db_entity::auth_event;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use security::jwt::Claims;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -30,7 +30,8 @@ pub(crate) fn record_auth_event(
     event_type: &str,
     req: &HttpRequest,
 ) {
-    let connection = pool.primary().clone();
+    // DbPool is an Arc-backed handle, so the spawned task can own a clone.
+    let pool = pool.clone();
     let ip_hash = req.peer_addr().map(|addr| hash_ip(&addr.ip().to_string()));
     let user_agent = user_agent_summary(req);
     let event_type = event_type.to_owned();
@@ -45,7 +46,7 @@ pub(crate) fn record_auth_event(
             created_at: sea_orm::ActiveValue::Set(Utc::now().into()),
         };
 
-        if let Err(error) = event.insert(&connection).await {
+        if let Err(error) = event.insert(pool.primary()).await {
             tracing::error!(event_type = %event_type, error = %error, "Failed to persist authentication audit event");
         }
     });

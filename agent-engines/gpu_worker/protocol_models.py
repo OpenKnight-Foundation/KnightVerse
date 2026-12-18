@@ -84,31 +84,35 @@ class NLErrorPayload(BaseModel):
 
 
 class Versioned(BaseModel):
+    # Server messages always carry every field, so their serialization
+    # schemas list defaulted fields (version, type) as required.
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     version: Literal["1.0"] = PROTOCOL_VERSION
 
 
 class AnalysisMessage(Versioned):
-    type: Literal["analysis"]
+    type: Literal["analysis"] = "analysis"
     payload: AnalysisPayload
 
 
 class NLRequestMessage(Versioned):
-    type: Literal["nl_request"]
+    type: Literal["nl_request"] = "nl_request"
     payload: NLRequestPayload
 
 
 class NLThinkingMessage(Versioned):
-    type: Literal["nl_thinking"]
+    type: Literal["nl_thinking"] = "nl_thinking"
     payload: ThinkingPayload
 
 
 class AnalysisCompleteMessage(Versioned):
-    type: Literal["analysis_complete"]
+    type: Literal["analysis_complete"] = "analysis_complete"
     payload: AnalysisResultPayload
 
 
 class NLCompleteMessage(Versioned):
-    type: Literal["nl_complete"]
+    type: Literal["nl_complete"] = "nl_complete"
     payload: NLCompletePayload
 
 
@@ -117,5 +121,5 @@ class ErrorMessage(Versioned):
 
 
 class NLErrorMessage(Versioned):
-    type: Literal["nl_error"]
+    type: Literal["nl_error"] = "nl_error"
     payload: NLErrorPayload

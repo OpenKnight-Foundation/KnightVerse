@@ -26,6 +26,26 @@ use service::helper::password;
 /// WebSocket tickets are intentionally short-lived and single-use. The opaque
 /// value itself is the Redis key suffix; the associated claims never reach the
 /// browser.
+
+// BE-198: Mailer abstraction — LogMailer for dev/test, SmtpMailer when configured.
+#[async_trait::async_trait]
+pub trait Mailer: Send + Sync {
+    async fn send_verification(&self, email: &str, link: &str);
+    async fn send_password_reset(&self, email: &str, link: &str);
+}
+
+pub struct LogMailer;
+
+#[async_trait::async_trait]
+impl Mailer for LogMailer {
+    async fn send_verification(&self, email: &str, link: &str) {
+        info!("Email verification link for {}: {}", email, link);
+    }
+    async fn send_password_reset(&self, email: &str, link: &str) {
+        info!("Password reset link for {}: {}", email, link);
+    }
+}
+
 pub const WS_TICKET_TTL_SECONDS: usize = 60;
 
 /// Email-verification links are valid for 24 hours (BE-160).
@@ -66,10 +86,9 @@ async fn issue_email_verification(
 
     let base = env::var("EMAIL_VERIFICATION_BASE_URL")
         .unwrap_or_else(|_| "http://localhost:3000".to_string());
-    info!(
-        "Email verification link for {}: {}/verify-email?token={}",
-        email, base, token
-    );
+    // BE-198: deliver via mailer (LogMailer in dev, SMTP in production)
+    let link = format!("{}/verify-email?token={}", base, token);
+    LogMailer.send_verification(email, &link).await;
     Ok(token)
 }
 

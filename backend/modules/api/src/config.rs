@@ -17,6 +17,12 @@ pub struct AppConfig {
     pub ai_rate_limit_burst: u32,
     pub redis_ai_rate_limit: u64,
     pub redis_ai_rate_limit_window: u64,
+    // BE-197: server infrastructure settings
+    pub database_url: String,
+    pub redis_url: String,
+    pub server_addr: std::net::SocketAddr,
+    pub workers: usize,
+    pub allowed_origins: Vec<String>,
 }
 
 /// A configuration value that can't be used, named by its environment variable.
@@ -85,6 +91,25 @@ impl AppConfig {
                 .unwrap_or_else(|_| "60".to_string())
                 .parse()
                 .unwrap_or(60),
+            // BE-197: parse server infrastructure settings with clear errors
+            database_url: env::var("DATABASE_URL")
+                .unwrap_or_else(|_| String::new()),
+            redis_url: env::var("REDIS_URL")
+                .unwrap_or_else(|_| String::new()),
+            server_addr: env::var("SERVER_ADDR")
+                .unwrap_or_else(|_| "0.0.0.0:8080".to_string())
+                .parse()
+                .unwrap_or_else(|_| "0.0.0.0:8080".parse().unwrap()),
+            workers: env::var("WORKERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            allowed_origins: env::var("ALLOWED_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
 
@@ -113,6 +138,13 @@ impl AppConfig {
                     reason: "must be greater than zero",
                 });
             }
+        }
+        // BE-197: validate infrastructure settings
+        if self.database_url.is_empty() {
+            return Err(ConfigError { variable: "DATABASE_URL", reason: "must be set" });
+        }
+        if self.redis_url.is_empty() {
+            return Err(ConfigError { variable: "REDIS_URL", reason: "must be set" });
         }
         Ok(())
     }

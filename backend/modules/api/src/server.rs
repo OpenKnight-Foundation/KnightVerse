@@ -22,7 +22,7 @@ use crate::players::{
 };
 use crate::password_reset::{forgot_password, reset_password};
 use crate::auth_events::list_auth_events;
-use crate::rate_limiter::RedisRateLimiter;
+use crate::rate_limiter::{OutagePolicy, RedisRateLimiter};
 use crate::request_id::RequestIdMiddleware;
 use crate::ws::{ws_route, ConnectionStateTracker, LobbyState};
 use actix::Actor;
@@ -310,7 +310,7 @@ pub async fn main() -> std::io::Result<()> {
             .unwrap();
 
         // Create Redis-backed rate limiters (shared across workers via Redis)
-        let auth_redis_limiter = RedisRateLimiter::new(
+        let auth_redis_limiter = RedisRateLimiter::for_auth_routes(
             rate_limiter_pool.clone(),
             config.redis_auth_rate_limit,
             config.redis_auth_rate_limit_window,

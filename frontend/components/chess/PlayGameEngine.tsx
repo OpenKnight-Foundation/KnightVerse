@@ -28,6 +28,7 @@ import { VoiceMoveInput } from "@/components/chess/VoiceMoveInput";
 import BlindfoldToggle from "@/components/chess/BlindfoldToggle";
 import { useSpeechSynthesis } from "@/hook/useSpeechSynthesis";
 import { useGamePreferences } from "@/context/GamePreferencesContext";
+import { useSound } from "@/context/SoundContext";
 import AICompanionHUD from "@/components/chess/AICompanionHUD";
 import { ReconnectionBanner } from "@/components/ReconnectionBanner";
 import { ConnectionStatusIndicator } from "@/components/chess/ConnectionStatusIndicator";
@@ -135,6 +136,16 @@ export default function PlayGameEngine({
     useBoardAnnouncer();
   const { preferences, setPreference } = useGamePreferences();
   const { speak: speakOpponentMove } = useSpeechSynthesis();
+  // FE-110 (#1351): audible move/capture/check cues from the sound settings.
+  const { playSound } = useSound();
+
+  /** Board cue for a freshly applied move: check > capture > plain move. */
+  const playMoveSound = useCallback(
+    (move: { captured?: string }, isCheck: boolean) => {
+      playSound(isCheck ? "check" : move.captured != null ? "capture" : "move");
+    },
+    [playSound],
+  );
 
   const handleFlipBoard = useCallback(() => {
     setBoardOrientation((prev) => (prev === "white" ? "black" : "white"));
@@ -264,6 +275,7 @@ export default function PlayGameEngine({
           from: move.from,
           to: move.to,
         });
+        playMoveSound(move, game.isCheck());
 
         // FE-52: spoken announcement of opponent moves (configurable volume/rate)
         if (preferences.ttsOpponentMoves) {
@@ -284,6 +296,7 @@ export default function PlayGameEngine({
     recordCheatMove,
     playerColor,
     announceMove,
+    playMoveSound,
     speakOpponentMove,
     preferences.ttsOpponentMoves,
     preferences.ttsVolume,
@@ -424,6 +437,7 @@ export default function PlayGameEngine({
           from: move.from,
           to: move.to,
         });
+        playMoveSound(move, game.isCheck());
         return true;
       } catch {
         return false;
@@ -439,6 +453,7 @@ export default function PlayGameEngine({
       recordCheatMove,
       playerColor,
       announceMove,
+      playMoveSound,
     ],
   );
 
@@ -475,6 +490,7 @@ export default function PlayGameEngine({
           from: move.from,
           to: move.to,
         });
+        playMoveSound(move, game.isCheck());
         return true;
       } catch {
         return false;
@@ -490,6 +506,7 @@ export default function PlayGameEngine({
       recordCheatMove,
       playerColor,
       announceMove,
+      playMoveSound,
     ],
   );
 

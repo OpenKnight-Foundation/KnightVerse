@@ -6,6 +6,7 @@ import { Chess } from "chess.js";
 import { AlertTriangle, Eye, LoaderCircle, LogOut, RefreshCcw, Signal } from "lucide-react";
 import { PlayerPanel } from "@/components/watch/PlayerPanel";
 import { SpectatorMoveList } from "@/components/watch/SpectatorMoveList";
+import { SpectatorChatPanel } from "@/components/watch/SpectatorChatPanel";
 import { useSpectatorSocket } from "@/hook/useSpectatorSocket";
 import { getGamePhase, getCapturedFromMoves } from "@/lib/spectatorUtils";
 import { cn } from "@/lib/utils";
@@ -76,7 +77,16 @@ function getGameOverText(status: string, result?: string) {
 }
 
 export function SpectatorBoard({ gameId, onLeave }: SpectatorBoardProps) {
-  const { status, gameState, disconnect, reconnect } = useSpectatorSocket(gameId);
+  const {
+    status,
+    gameState,
+    chatMessages,
+    chatNotice,
+    canSendChat,
+    sendChatMessage,
+    disconnect,
+    reconnect,
+  } = useSpectatorSocket(gameId);
   const [displayClocks, setDisplayClocks] = useState({ white: 0, black: 0 });
 
   useEffect(() => {
@@ -267,6 +277,13 @@ export function SpectatorBoard({ gameId, onLeave }: SpectatorBoardProps) {
           </div>
 
           <SpectatorMoveList moves={gameState?.moves ?? []} currentFen={gameState?.fen ?? "start"} />
+          <SpectatorChatPanel
+            status={status}
+            messages={chatMessages}
+            notice={chatNotice}
+            canSend={canSendChat}
+            onSend={sendChatMessage}
+          />
         </div>
       </div>
     </div>

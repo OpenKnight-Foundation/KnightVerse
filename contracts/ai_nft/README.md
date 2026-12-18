@@ -36,6 +36,16 @@ the flag, and `operator_transfer` uses it. Self-approval is rejected with
 100,000-ledger threshold and 500,000-ledger TTL extension. Every transfer and
 burn clears any per-token approval.
 
+## Transfers and supply cap
+
+`transfer` rejects a no-op transfer to the current owner and a transfer to the
+contract address itself with distinct typed errors.
+
+`set_max_supply` optionally caps the number of live NFTs. The cap can be set
+once by the admin and can only be lowered afterwards; it cannot be removed or
+raised. Burned tokens are removed from `total_supply`, so they free capacity
+under the cap.
+
 ## Royalty follow-up (SC-119, #1578)
 
 The royalty work tracked by [SC-119](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1578)

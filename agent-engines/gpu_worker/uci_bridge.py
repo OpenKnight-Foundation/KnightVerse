@@ -100,6 +100,8 @@ class AsyncUciBridge:
         self._process: UciProcess | None = None
         self._command_lock = asyncio.Lock()
         self._supported_options: set[str] = set()
+        self.engine_id_name: str | None = None
+        self.engine_id_author: str | None = None
         # Every MultiPV line from the most recent search, ordered best first.
         # Populated by :meth:`go`; consumers use it to choose between the
         # engine's candidate moves.
@@ -266,6 +268,10 @@ class AsyncUciBridge:
         """Read startup metadata until `uciok` is observed."""
 
         async def matcher(line: str) -> bool | None:
+            if line.startswith("id name "):
+                self.engine_id_name = line.removeprefix("id name ").strip()
+            elif line.startswith("id author "):
+                self.engine_id_author = line.removeprefix("id author ").strip()
             option_name = parse_option_name(line)
             if option_name:
                 self._supported_options.add(option_name)
@@ -274,6 +280,20 @@ class AsyncUciBridge:
             return None
 
         await self._wait_for(matcher, timeout_seconds=self.startup_timeout_seconds)
+
+    @property
+    def engine_version(self) -> str | None:
+        "Extract the engine version from the UCI `id name` line."
+
+        if not self.engine_id_name:
+            return None
+        parts = self.engine_id_name.split()
+        if len(parts) < 2:
+            return None
+        candidate = parts[-1]
+        if any(character.isdigit() for character in candidate):
+            return candidate
+        return None
 
     async def _set_option_if_supported(self, name: str, value: str | None) -> None:
         """Send `setoption` only when the engine reported support for it."""

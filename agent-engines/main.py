@@ -28,11 +28,11 @@ from gpu_worker.deployment_pipeline import (
 )
 import websockets
 
-# Configure logging with a professional format
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+from gpu_worker.logging_context import configure_logging, set_connection_id, set_request_id, clear_context_vars
+
+# Configure logging according to the LOG_FORMAT environment variable.
+configure_logging(os.environ.get("LOG_FORMAT", "text"))
+
 logger = logging.getLogger("KnightVerse.AgentEngine")
 
 class EngineType(Enum):

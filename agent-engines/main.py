@@ -269,11 +269,15 @@ class AgentEngineOrchestrator:
 
     async def start(self):
         """Start the orchestrator services."""
-        await self.decentralized.start()
         host = self.settings.agent_ws_host
         port = self.settings.agent_ws_port
         self._ws_server = await websockets.serve(self.websocket_handler, host, port)
         logger.info(f"WebSocket server started on ws://{host}:{port}")
+
+        try:
+            await self.decentralized.start()
+        except Exception as exc:
+            logger.error("Orchestrator startup failed; WebSocket server remains available: %s", exc, exc_info=True)
 
     async def shutdown(self):
         """Shutdown the orchestrator services."""

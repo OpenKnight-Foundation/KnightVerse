@@ -51,9 +51,12 @@ def error_message(
 ) -> dict[str, Any]:
     """Build a typed error envelope: type=error, payload={request_id, code, message}."""
 
-    return ErrorMessage(
-        payload={"request_id": request_id, "code": code, "message": message}
-    ).model_dump(mode="json")
+    return {
+        **ErrorMessage(
+            payload={"request_id": request_id, "code": code, "message": message}
+        ).model_dump(mode="json"),
+        "error": message,
+    }
 
 
 def nl_error_message(

@@ -364,13 +364,29 @@ fn test_settle_blocked_while_disputed() {
 // =============================================================================
 
 #[test]
-fn test_admin_fast_path_settle_transfers_pot() {
+fn test_admin_fast_path_settle_waits_for_challenge_window() {
     let ctx = setup();
     let match_id = 21u64;
     create_default_escrow(&ctx, match_id);
     fund_default_escrow(&ctx, match_id);
 
     client(&ctx).settle_match(&match_id, &ctx.admin, &ctx.player_b);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::PendingPayout);
+    assert_eq!(escrow.pending_winner, PendingWinner::Winner(ctx.player_b.clone()));
+    assert_eq!(
+        escrow.claimable_at,
+        START_TS + SETTLEMENT_CHALLENGE_SECS
+    );
+    assert!(client(&ctx).try_release_payout(&match_id).is_err());
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + SETTLEMENT_CHALLENGE_SECS);
+    client(&ctx).release_payout(&match_id);
 
     assert_eq!(balance_of(&ctx, &ctx.player_b), STAKE * 2);
     assert_eq!(balance_of(&ctx, &ctx.player_a), 0);
@@ -685,4 +701,98 @@ fn test_events_emitted_across_dispute_lifecycle() {
     client(&ctx).resolve_dispute(&match_id, &ctx.player_b);
     // `payout` + `resolved` at minimum.
     assert!(ctx.env.events().all().len() >= before_resolve + 2);
+}
+
+// =============================================================================
+// FUNDING DEADLINE & SETTLEMENT CHALLENGE WINDOW
+// =============================================================================
+
+#[test]
+fn test_cancel_half_funded_escrow_after_deadline() {
+    let ctx = setup();
+    let match_id = 60u64;
+    create_default_escrow(&ctx, match_id);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.funding_deadline, START_TS + FUNDING_DEADLINE_SECS);
+
+    token_admin(&ctx).mint(&ctx.player_a, &STAKE);
+    client(&ctx).fund_escrow(&match_id, &ctx.player_a);
+
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.player_a)
+        .is_err());
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + FUNDING_DEADLINE_SECS);
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.outsider)
+        .is_err());
+
+    let before_cancel = ctx.env.events().all().len();
+    client(&ctx).cancel_unfunded(&match_id, &ctx.admin);
+    assert_eq!(ctx.env.events().all().len(), before_cancel + 1);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_a), STAKE);
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), 0);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::Cancelled);
+    assert_eq!(escrow.pot, 0);
+    assert!(!escrow.funded_a && !escrow.funded_b);
+}
+
+#[test]
+fn test_fully_funded_escrow_cannot_be_cancelled() {
+    let ctx = setup();
+    let match_id = 61u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + FUNDING_DEADLINE_SECS);
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.player_a)
+        .is_err());
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+    assert_eq!(
+        client(&ctx).get_escrow(&match_id).unwrap().status,
+        EscrowStatus::Funded
+    );
+}
+
+#[test]
+fn test_dispute_during_settlement_window_blocks_payout() {
+    let ctx = setup();
+    let match_id = 62u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+
+    client(&ctx).settle_match(&match_id, &ctx.admin, &ctx.player_b);
+    let claimable_at = client(&ctx)
+        .get_escrow(&match_id)
+        .unwrap()
+        .claimable_at;
+
+    ctx.env.ledger().set_timestamp(START_TS + 1);
+    client(&ctx).dispute_match(&match_id, &ctx.player_a);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::Disputed);
+    assert_eq!(escrow.pending_winner, PendingWinner::None);
+    assert_eq!(escrow.claimable_at, 0);
+
+    ctx.env.ledger().set_timestamp(claimable_at);
+    assert!(client(&ctx).try_release_payout(&match_id).is_err());
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+
+    client(&ctx).vote(&match_id, &ctx.arbiter_1, &VoteChoice::PlayerA);
+    client(&ctx).vote(&match_id, &ctx.arbiter_2, &VoteChoice::PlayerA);
+    client(&ctx).resolve_dispute(&match_id, &ctx.arbiter_3);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_a), STAKE * 2);
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
 }

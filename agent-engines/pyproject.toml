@@ -32,5 +32,12 @@ dev = [
 asyncio_mode = "auto"
 testpaths = ["tests"]
 
+[tool.mypy]
+strict = true
+ignore_missing_imports = false
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+show_error_codes = true
+
 [tool.setuptools]
 packages = ["gpu_worker"]

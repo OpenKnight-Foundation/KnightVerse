@@ -1,3 +1,4 @@
+use crate::archive::{spawn_archive, ArchiveJob, ArchiveSettings};
 use crate::metrics::{decrement_active_games, increment_active_games, increment_game_events};
 use actix_web::{
     delete, get, post, put,
@@ -10,6 +11,7 @@ use dto::games::{
     ImportGameRequest, ImportGameResponse, JoinGameRequest, ListGamesQuery, MakeMoveRequest,
 };
 use error::error::ApiError;
+use sea_orm::EntityTrait;
 use security::jwt::Claims;
 use serde_json::json;
 use service::games::GameService;
@@ -559,23 +561,94 @@ pub async fn complete_game(
         return ApiError::ValidationError(errors).error_response();
     }
 
-    let _player_id = match authenticated_player(&req) {
+    let player_id = match authenticated_player(&req) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
 
     let game_id = id.into_inner();
 
-    let result_enum = match payload.result.as_str() {
-        "white_wins" => db_entity::game::ResultSide::WhiteWins,
-        "black_wins" => db_entity::game::ResultSide::BlackWins,
-        "draw" => db_entity::game::ResultSide::Draw,
-        "abandoned" => db_entity::game::ResultSide::Abandoned,
-        _ => {
+    let game = match db_entity::game::Entity::find_by_id(game_id)
+        .one(pool.replica())
+        .await
+    {
+        Ok(Some(game)) => game,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(json!({
+                "message": "Game not found"
+            }));
+        }
+        Err(e) => {
+            eprintln!("complete_game lookup failed: {e}");
+            return HttpResponse::InternalServerError().json(json!({
+                "message": "Failed to load game"
+            }));
+        }
+    };
+
+    let is_participant = game.white_player == player_id || game.black_player == player_id;
+    let claims = req.extensions().get::<security::jwt::Claims>().cloned();
+    let is_admin = claims
+        .as_ref()
+        .map(crate::admin::is_admin)
+        .unwrap_or(false);
+
+    if !is_participant && !is_admin {
+        return HttpResponse::Forbidden().json(json!({
+            "message": "You are not a participant in this game"
+        }));
+    }
+
+    fn parse_result_str(s: &str) -> Option<db_entity::game::ResultSide> {
+        match s {
+            "white_wins" => Some(db_entity::game::ResultSide::WhiteWins),
+            "black_wins" => Some(db_entity::game::ResultSide::BlackWins),
+            "draw" => Some(db_entity::game::ResultSide::Draw),
+            "abandoned" => Some(db_entity::game::ResultSide::Abandoned),
+            _ => None,
+        }
+    }
+
+    let result_enum = if is_admin {
+        let Some(r) = parse_result_str(payload.result.as_str()) else {
             return HttpResponse::BadRequest().json(json!({
                 "message": "Invalid result. Must be one of: white_wins, black_wins, draw, abandoned"
             }));
+        };
+        if let Some(c) = &claims {
+            let _ = service::admin_audit::perform_admin_action(
+                pool.get_ref(),
+                c.player_id,
+                service::admin_audit::AdminActionType::ResolveDispute,
+                game_id,
+                Some("Manual game result set by admin".to_string()),
+                serde_json::json!({
+                    "endpoint": "complete_game",
+                    "result": payload.result,
+                    "source": "admin_manual"
+                }),
+            )
+            .await;
         }
+        r
+    } else {
+        // Players can only settle what the stored position decides.
+        match chess::result_from_fen(&game.fen) {
+            Ok(Some(result)) => result,
+            Ok(None) | Err(_) => {
+                return HttpResponse::BadRequest().json(json!({
+                    "message": "Result cannot be determined from stored game state"
+                }));
+            }
+        }
+    };
+
+    let effective_result_str = match &result_enum {
+        db_entity::game::ResultSide::WhiteWins => "white_wins",
+        db_entity::game::ResultSide::BlackWins => "black_wins",
+        db_entity::game::ResultSide::Draw => "draw",
+        db_entity::game::ResultSide::Abandoned => "abandoned",
+        db_entity::game::ResultSide::Ongoing => "ongoing",
     };
 
     // An explicit K-factor keeps the legacy single-K behavior. When absent,
@@ -617,13 +690,53 @@ pub async fn complete_game(
             decrement_active_games();
             increment_game_events("completed");
 
+            // BE-135: hand the finished game to the archiver. This is a no-op
+            // unless IPFS_GATEWAY / ARWEAVE_GATEWAY are configured, and it
+            // never blocks the response — the player is waiting on their
+            // rating, not on an upload.
+            if let Ok(Some(game)) = db_entity::game::Entity::find_by_id(game_id)
+                .one(pool.replica())
+                .await
+            {
+                let moves = game
+                    .pgn
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                spawn_archive(
+                    ArchiveSettings::from_env(),
+                    ArchiveJob {
+                        game_id,
+                        white: game.white_player.to_string(),
+                        black: game.black_player.to_string(),
+                        result: effective_result_str.to_string(),
+                        // `CompleteGameRequest` does not carry the time
+                        // control and the `game` row does not store it, so the
+                        // archive records it as unknown rather than guessing.
+                        time_control: "-".to_string(),
+                        moves,
+                        rated: true,
+                        // `started_at` is stored with a fixed offset; the
+                        // archive timestamps are UTC.
+                        started_at: game.started_at.with_timezone(&chrono::Utc),
+                        completed_at: chrono::Utc::now(),
+                    },
+                );
+            }
+
             let white_change = white_new_rating - white_old_rating;
             let black_change = black_new_rating - black_old_rating;
 
             HttpResponse::Ok().json(CompleteGameResponse {
                 success: true,
                 game_id,
-                result: payload.result.clone(),
+                result: effective_result_str.to_string(),
                 white_new_rating,
                 black_new_rating,
                 rating_change_white: white_change,
@@ -634,7 +747,7 @@ pub async fn complete_game(
         Err(ApiError::NotFound(_)) => HttpResponse::NotFound().json(CompleteGameResponse {
             success: false,
             game_id,
-            result: payload.result.clone(),
+            result: effective_result_str.to_string(),
             white_new_rating: white_old_rating,
             black_new_rating: black_old_rating,
             rating_change_white: 0,
@@ -644,7 +757,7 @@ pub async fn complete_game(
         Err(ApiError::BadRequest(msg)) => HttpResponse::BadRequest().json(CompleteGameResponse {
             success: false,
             game_id,
-            result: payload.result.clone(),
+            result: effective_result_str.to_string(),
             white_new_rating: white_old_rating,
             black_new_rating: black_old_rating,
             rating_change_white: 0,
@@ -656,7 +769,7 @@ pub async fn complete_game(
             HttpResponse::InternalServerError().json(CompleteGameResponse {
                 success: false,
                 game_id,
-                result: payload.result.clone(),
+                result: effective_result_str.to_string(),
                 white_new_rating: white_old_rating,
                 black_new_rating: black_old_rating,
                 rating_change_white: 0,

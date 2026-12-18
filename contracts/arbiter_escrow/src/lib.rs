@@ -15,7 +15,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env,
+    Address, BytesN, Env, Symbol,
 };
 
 // =============================================================================
@@ -38,6 +38,12 @@ pub const QUORUM: u32 = 2;
 
 /// Number of Fair Play Arbiters appointed per match.
 pub const ARBITER_COUNT: u32 = 3;
+
+/// Default window during which players may fund an escrow.
+pub const FUNDING_DEADLINE_SECS: u64 = 24 * 60 * 60; // 24 hours
+
+/// Window between an admin's proposed settlement and claimable payout.
+pub const SETTLEMENT_CHALLENGE_SECS: u64 = 24 * 60 * 60; // 24 hours
 
 // =============================================================================
 // ERRORS
@@ -84,6 +90,22 @@ pub enum EscrowError {
     ResolutionAvailable = 17,
     /// Caller is not allowed to perform this operation
     Unauthorized = 18,
+    /// Funding is closed because the funding deadline has passed
+    FundingDeadlinePassed = 19,
+    /// The funding deadline has not elapsed yet
+    FundingDeadlineNotElapsed = 20,
+    /// The settlement challenge window has not elapsed yet
+    SettlementWindowOpen = 21,
+    /// The settlement challenge window has elapsed
+    SettlementWindowClosed = 22,
+    /// The named arbiter is not on this match's panel
+    ArbiterNotOnPanel = 23,
+    /// The named arbiter has already voted and cannot be replaced
+    ArbiterAlreadyVoted = 24,
+    /// The new arbiter would duplicate an existing panel member
+    DuplicateArbiter = 25,
+    /// The new arbiter is one of the match players
+    ArbiterIsPlayer = 26,
 }
 
 // =============================================================================
@@ -103,6 +125,10 @@ pub enum EscrowStatus {
     Disputed = 3,
     /// Funds have been released or refunded; the escrow is closed
     Resolved = 4,
+    /// Admin proposed a winner; funds await the challenge window
+    PendingPayout = 5,
+    /// Funding deadline passed before both players deposited; deposits returned
+    Cancelled = 6,
 }
 
 /// The three ways an arbiter can vote on a disputed match.
@@ -137,6 +163,16 @@ pub enum Outcome {
     Decided(VoteChoice),
 }
 
+/// Proposed winner recorded while a settlement is pending payout.
+/// Stored as an enum because `Option<Address>` is not supported as a
+/// `#[contracttype]` struct field.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingWinner {
+    None,
+    Winner(Address),
+}
+
 /// Full state of a single match escrow.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,16 +187,24 @@ pub struct MatchEscrow {
     pub pot: i128,
     pub funded_a: bool,
     pub funded_b: bool,
+    /// Timestamp after which an under-funded escrow may be cancelled
+    pub funding_deadline: u64,
     pub arbiter_1: Address,
     pub arbiter_2: Address,
     pub arbiter_3: Address,
     pub status: EscrowStatus,
+    /// Winner proposed by `settle_match`, awaiting `release_payout`
+    pub pending_winner: PendingWinner,
+    /// Timestamp at which the proposed winner may claim the pot
+    pub claimable_at: u64,
     /// Ledger timestamp at which the dispute was raised (0 if never disputed)
     pub dispute_started_at: u64,
     /// End of the 48-hour arbitration window (0 if never disputed)
     pub arbitration_deadline: u64,
     /// Deadline of the 7-day time-locked fallback (0 if never disputed)
     pub fallback_deadline: u64,
+    /// SHA-256 hash of the off-chain evidence bundle (zero if never disputed)
+    pub evidence_hash: BytesN<32>,
     pub votes_for_a: u32,
     pub votes_for_b: u32,
     pub votes_for_refund: u32,
@@ -186,6 +230,8 @@ pub enum DataKey {
     Escrow(u64),
     /// Recorded vote for a given match and arbiter (presence blocks double votes)
     ArbiterVote(u64, Address),
+    /// Admin-configured default funding window in seconds
+    FundingWindow,
 }
 
 // =============================================================================
@@ -223,6 +269,33 @@ impl ArbiterEscrowContract {
     /// Get the contract admin.
     pub fn get_admin(env: Env) -> Address {
         Self::admin(&env)
+    }
+
+    /// Configure the default funding window used by newly created escrows.
+    pub fn set_funding_window(env: Env, admin: Address, funding_window_secs: u64) {
+        admin.require_auth();
+        Self::check_admin(&env, &admin);
+        if funding_window_secs == 0 {
+            panic_with_error!(&env, EscrowError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::FundingWindow, &funding_window_secs);
+        env.events()
+            .publish((symbol_short!("fund_cfg"),), (admin, funding_window_secs));
+    }
+
+    /// Default funding window used for new escrows, in seconds.
+    pub fn funding_window(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::FundingWindow)
+            .unwrap_or(FUNDING_DEADLINE_SECS)
+    }
+
+    /// Window between a proposed settlement and its claimable payout.
+    pub fn settlement_challenge_window(_env: Env) -> u64 {
+        SETTLEMENT_CHALLENGE_SECS
     }
 
     // =========================================================================
@@ -271,6 +344,11 @@ impl ArbiterEscrowContract {
             panic_with_error!(&env, EscrowError::InvalidArbiterPanel);
         }
 
+        let funding_deadline = env
+            .ledger()
+            .timestamp()
+            .saturating_add(Self::funding_window(env.clone()));
+
         let escrow = MatchEscrow {
             match_id,
             token: token.clone(),
@@ -280,13 +358,17 @@ impl ArbiterEscrowContract {
             pot: 0,
             funded_a: false,
             funded_b: false,
+            funding_deadline,
             arbiter_1: arbiter_1.clone(),
             arbiter_2: arbiter_2.clone(),
             arbiter_3: arbiter_3.clone(),
             status: EscrowStatus::AwaitingFunding,
+            pending_winner: PendingWinner::None,
+            claimable_at: 0,
             dispute_started_at: 0,
             arbitration_deadline: 0,
             fallback_deadline: 0,
+            evidence_hash: BytesN::from_array(&env, &[0u8; 32]),
             votes_for_a: 0,
             votes_for_b: 0,
             votes_for_refund: 0,
@@ -325,6 +407,9 @@ impl ArbiterEscrowContract {
         if (is_a && escrow.funded_a) || (is_b && escrow.funded_b) {
             panic_with_error!(&env, EscrowError::AlreadyFunded);
         }
+        if env.ledger().timestamp() >= escrow.funding_deadline {
+            panic_with_error!(&env, EscrowError::FundingDeadlinePassed);
+        }
 
         player.require_auth();
 
@@ -356,6 +441,51 @@ impl ArbiterEscrowContract {
         }
     }
 
+    /// Cancel an escrow that was not fully funded before its deadline and
+    /// return whatever each player deposited.
+    pub fn cancel_unfunded(env: Env, match_id: u64, caller: Address) {
+        caller.require_auth();
+
+        let mut escrow = Self::read_escrow(&env, match_id);
+        if escrow.status != EscrowStatus::AwaitingFunding {
+            panic_with_error!(&env, EscrowError::InvalidStatus);
+        }
+
+        let is_admin = Self::admin(&env) == caller;
+        if caller != escrow.player_a && caller != escrow.player_b && !is_admin {
+            panic_with_error!(&env, EscrowError::NotParticipant);
+        }
+
+        let now = env.ledger().timestamp();
+        if now < escrow.funding_deadline {
+            panic_with_error!(&env, EscrowError::FundingDeadlineNotElapsed);
+        }
+
+        let refund_a = if escrow.funded_a { escrow.stake } else { 0 };
+        let refund_b = if escrow.funded_b { escrow.stake } else { 0 };
+        let token_client = token::Client::new(&env, &escrow.token);
+        let contract = env.current_contract_address();
+        if refund_a > 0 {
+            token_client.transfer(&contract, &escrow.player_a, &refund_a);
+        }
+        if refund_b > 0 {
+            token_client.transfer(&contract, &escrow.player_b, &refund_b);
+        }
+
+        escrow.status = EscrowStatus::Cancelled;
+        escrow.pot = 0;
+        escrow.funded_a = false;
+        escrow.funded_b = false;
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(match_id), &escrow);
+
+        env.events().publish(
+            (symbol_short!("cancel"), match_id),
+            (caller, refund_a, refund_b),
+        );
+    }
+
     // =========================================================================
     // UNDISPUTED SETTLEMENT (FROZEN ONCE DISPUTED)
     // =========================================================================
@@ -374,6 +504,41 @@ impl ArbiterEscrowContract {
             panic_with_error!(&env, EscrowError::InvalidStatus);
         }
 
+        if winner != escrow.player_a && winner != escrow.player_b {
+            panic_with_error!(&env, EscrowError::InvalidPlayer);
+        }
+
+        let now = env.ledger().timestamp();
+        escrow.status = EscrowStatus::PendingPayout;
+        escrow.pending_winner = PendingWinner::Winner(winner.clone());
+        escrow.claimable_at = now.saturating_add(SETTLEMENT_CHALLENGE_SECS);
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(match_id), &escrow);
+
+        env.events().publish(
+            (symbol_short!("settle"), match_id),
+            (winner, escrow.claimable_at),
+        );
+    }
+
+    /// Release a settlement after its challenge window if it was not disputed.
+    /// Permissionless by design: anyone may finalize an uncontested payout.
+    pub fn release_payout(env: Env, match_id: u64) {
+        let mut escrow = Self::read_escrow(&env, match_id);
+        if escrow.status != EscrowStatus::PendingPayout {
+            panic_with_error!(&env, EscrowError::InvalidStatus);
+        }
+
+        let now = env.ledger().timestamp();
+        if now < escrow.claimable_at {
+            panic_with_error!(&env, EscrowError::SettlementWindowOpen);
+        }
+
+        let winner = match escrow.pending_winner.clone() {
+            PendingWinner::Winner(winner) => winner,
+            PendingWinner::None => panic_with_error!(&env, EscrowError::InvalidStatus),
+        };
         let choice = if winner == escrow.player_a {
             VoteChoice::PlayerA
         } else if winner == escrow.player_b {
@@ -385,13 +550,15 @@ impl ArbiterEscrowContract {
         Self::release(&env, &escrow, choice);
         escrow.status = EscrowStatus::Resolved;
         escrow.outcome = Outcome::Decided(choice);
-        escrow.resolved_at = env.ledger().timestamp();
+        escrow.resolved_at = now;
+        escrow.pending_winner = PendingWinner::None;
+        escrow.claimable_at = 0;
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
 
         env.events()
-            .publish((symbol_short!("settle"), match_id), winner);
+            .publish((symbol_short!("released"), match_id), winner);
     }
 
     /// Settle an undisputed match as a draw/refund, returning each stake.
@@ -426,11 +593,12 @@ impl ArbiterEscrowContract {
     ///
     /// Callable by either player or the admin. Opens the 48-hour arbitration
     /// window and arms the 7-day time-locked fallback.
-    pub fn dispute_match(env: Env, match_id: u64, caller: Address) {
+    pub fn dispute_match(env: Env, match_id: u64, caller: Address, evidence_hash: BytesN<32>) {
         caller.require_auth();
 
         let mut escrow = Self::read_escrow(&env, match_id);
-        if escrow.status != EscrowStatus::Funded {
+        let from_pending_payout = escrow.status == EscrowStatus::PendingPayout;
+        if escrow.status != EscrowStatus::Funded && !from_pending_payout {
             panic_with_error!(&env, EscrowError::InvalidStatus);
         }
 
@@ -440,10 +608,18 @@ impl ArbiterEscrowContract {
         }
 
         let now = env.ledger().timestamp();
+        if from_pending_payout {
+            if now >= escrow.claimable_at {
+                panic_with_error!(&env, EscrowError::SettlementWindowClosed);
+            }
+            escrow.pending_winner = PendingWinner::None;
+            escrow.claimable_at = 0;
+        }
         escrow.status = EscrowStatus::Disputed;
         escrow.dispute_started_at = now;
         escrow.arbitration_deadline = now + ARBITRATION_WINDOW_SECS;
         escrow.fallback_deadline = now + FALLBACK_TIMEOUT_SECS;
+        escrow.evidence_hash = evidence_hash.clone();
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
@@ -454,7 +630,58 @@ impl ArbiterEscrowContract {
                 caller,
                 escrow.arbitration_deadline,
                 escrow.fallback_deadline,
+                evidence_hash,
             ),
+        );
+    }
+
+    /// Replace an unresponsive arbiter while the dispute is still open.
+    ///
+    /// Admin-only. The outgoing arbiter must not have voted yet, and the
+    /// arbitration deadline must not have passed. The deadline is never
+    /// extended by this operation.
+    pub fn replace_arbiter(env: Env, match_id: u64, admin: Address, old: Address, new: Address) {
+        admin.require_auth();
+        Self::check_admin(&env, &admin);
+
+        let mut escrow = Self::read_escrow(&env, match_id);
+        if escrow.status != EscrowStatus::Disputed {
+            panic_with_error!(&env, EscrowError::InvalidStatus);
+        }
+        if env.ledger().timestamp() >= escrow.arbitration_deadline {
+            panic_with_error!(&env, EscrowError::ArbitrationWindowClosed);
+        }
+        if !Self::is_arbiter(&escrow, &old) {
+            panic_with_error!(&env, EscrowError::ArbiterNotOnPanel);
+        }
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::ArbiterVote(match_id, old.clone()))
+        {
+            panic_with_error!(&env, EscrowError::ArbiterAlreadyVoted);
+        }
+        if new == escrow.arbiter_1 || new == escrow.arbiter_2 || new == escrow.arbiter_3 {
+            panic_with_error!(&env, EscrowError::DuplicateArbiter);
+        }
+        if new == escrow.player_a || new == escrow.player_b {
+            panic_with_error!(&env, EscrowError::ArbiterIsPlayer);
+        }
+
+        if old == escrow.arbiter_1 {
+            escrow.arbiter_1 = new.clone();
+        } else if old == escrow.arbiter_2 {
+            escrow.arbiter_2 = new.clone();
+        } else {
+            escrow.arbiter_3 = new.clone();
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(match_id), &escrow);
+
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_replaced"), match_id),
+            (old, new),
         );
     }
 
@@ -697,3 +924,46 @@ impl ArbiterEscrowContract {
 
 #[cfg(test)]
 mod test;
+
+// SC-105: timelocked upgrade path. The admin proposes new code with
+// `propose_upgrade`; it can only be installed with `apply_upgrade` after
+// `upgrade_timelock::UPGRADE_DELAY_SECS` (48 hours). Storage, timelock and
+// events live in the shared `upgrade_timelock` crate.
+#[contractimpl]
+impl ArbiterEscrowContract {
+    /// Admin only. Records `wasm_hash` as the pending upgrade (restarting the
+    /// timelock if one was already pending) and returns the timestamp from
+    /// which it can be applied. Emits `("upg_prop", wasm_hash) -> eta`.
+    pub fn propose_upgrade(env: Env, wasm_hash: soroban_sdk::BytesN<32>) -> u64 {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::propose(&env, wasm_hash)
+    }
+
+    /// Admin only. Installs the pending code once the timelock has expired.
+    /// Emits `("upgraded", wasm_hash)`.
+    pub fn apply_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::apply(&env);
+    }
+
+    /// Admin only. Withdraws the pending upgrade. Emits `("upg_cncl", wasm_hash)`.
+    pub fn cancel_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::cancel(&env);
+    }
+
+    /// The pending upgrade and the time it becomes applicable, if any.
+    pub fn pending_upgrade(env: Env) -> Option<upgrade_timelock::PendingUpgrade> {
+        upgrade_timelock::pending(&env)
+    }
+}
+
+fn sc105_admin(env: &Env) -> Address {
+    env.storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .expect("admin not set")
+}
+
+#[cfg(test)]
+mod upgrade_test;

@@ -1,5 +1,5 @@
 use actix::prelude::*;
-use actix_web::error::ErrorUnauthorized;
+use actix_web::error::{ErrorInternalServerError, ErrorUnauthorized};
 use actix_web::{web, Error, HttpRequest, HttpResponse};
 use actix_web_actors::ws;
 use db::DbPool;
@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::moderation::{self, ChatDecision, ChatModerator};
+use crate::move_order::{MoveDecision, MoveOrderGuard};
 use crate::redis_broadcast::{spawn_subscriber_task, RedisBroadcaster, SpectatorSubscription};
 
 use chrono::{DateTime, Utc};
@@ -115,6 +116,14 @@ pub enum ExtendedWsMessage {
     OpponentReconnected,
 }
 
+/// Server wall-clock in milliseconds, used as `now_ms` for the reorder window.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 /// Core WebSocket message types
 #[derive(Message, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[rtype(result = "()")]
@@ -125,6 +134,13 @@ pub enum WsMessage {
         to: String,
         san: String,
         fen: String,
+        /// Client-side monotonically increasing sequence id (BE-135).
+        ///
+        /// `#[serde(default)]` keeps this backward compatible: a client that
+        /// does not stamp its moves deserializes to `None` and its moves are
+        /// forwarded in arrival order, exactly as before.
+        #[serde(default)]
+        seq: Option<u64>,
     },
     Clock {
         white: u32,
@@ -134,6 +150,9 @@ pub enum WsMessage {
         result: String,
         final_fen: String,
     },
+    /// BE-151: a player resigning is a distinct action; the server settles the
+    /// game and emits `End` itself.
+    Resign,
     Error {
         code: u16,
         message: String,
@@ -542,6 +561,16 @@ pub struct WsSession {
     pub session_id: String,
     pub is_spectator: bool,
     pub redis_sub_task: Option<SpectatorSubscription>,
+    /// Out-of-order move resolution for this player (BE-135).
+    pub move_order: MoveOrderGuard,
+    /// BE-148/149: server-side persistence and clock authority.
+    pub db_pool: Option<DbPool>,
+    pub white_time_ms: u64,
+    pub black_time_ms: u64,
+    pub last_move_ms: u64,
+    pub clocks_initialized: bool,
+    /// BE-201: per-connection client frame token bucket.
+    pub session_limiter: crate::rate_limiter::SessionRateLimiter,
 }
 
 impl WsSession {
@@ -684,6 +713,36 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                 self.hb = std::time::Instant::now();
             }
             Ok(ws::Message::Text(text)) => {
+                // BE-201: enforce per-connection client frame budget.
+                // Heartbeat pongs are excluded (they are ws::Message::Pong, not Text).
+                use crate::rate_limiter::{FrameDecision, DropReason};
+                match self.session_limiter.check(std::time::Instant::now()) {
+                    FrameDecision::Accept => {}
+                    FrameDecision::Dropped(DropReason::RateExceeded) => {
+                        let _ = ctx.address().try_send(WsMessage::Error {
+                            code: 429,
+                            message: "Message rate limit exceeded".to_string(),
+                        });
+                        return;
+                    }
+                    FrameDecision::InCooldown { retry_after_secs } => {
+                        let _ = ctx.address().try_send(WsMessage::Error {
+                            code: 429,
+                            message: format!(
+                                "Connection throttled. Retry after {}s",
+                                retry_after_secs
+                            ),
+                        });
+                        ctx.close(Some(ws::CloseReason {
+                            code: ws::CloseCode::Policy,
+                            description: Some("message rate limit exceeded".to_string()),
+                        }));
+                        ctx.stop();
+                        return;
+                    }
+                    FrameDecision::Dropped(_) => return,
+                }
+
                 let Ok(ws_msg) = serde_json::from_str::<WsMessage>(&text) else {
                     return;
                 };
@@ -705,25 +764,167 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
 }
 
 impl WsSession {
-    /// Player-originated message handling. Moves/clock/end updates go out
-    /// on the fast in-process lobby path (unaffected latency for the
-    /// opponent) AND are published to Redis, fire-and-forget, so spectators
-    /// on any backend node pick them up. The Redis publish never blocks
-    /// this handler — `publish_fire_and_forget` just spawns a task.
-    fn handle_player_message(&mut self, ws_msg: WsMessage, _ctx: &mut ws::WebsocketContext<Self>) {
-        match &ws_msg {
-            WsMessage::Move { .. } | WsMessage::Clock { .. } | WsMessage::End { .. } => {
-                self.lobby.do_send(Broadcast {
-                    game_id: self.game_id.clone(),
-                    message: ws_msg.clone(),
-                });
-                // Single publish per move/clock/end event, non-blocking.
-                self.redis.publish_fire_and_forget(&self.game_id, &ws_msg);
+    /// Player-originated message handling. Moves are validated and persisted
+    /// through `GameService` before anything is broadcast (BE-148); clocks and
+    /// end results are never trusted from clients (BE-149/BE-150).
+    fn handle_player_message(&mut self, ws_msg: WsMessage, ctx: &mut ws::WebsocketContext<Self>) {
+        match ws_msg {
+            WsMessage::Move { from, to, san, fen, seq } => {
+                // BE-135: sequenced moves go through the reorder buffer first.
+                let now_ms = now_millis();
+                let player_key = self.player_id.to_string();
+                match self.move_order.accept(&player_key, seq, &san, now_ms) {
+                    MoveDecision::Apply(_) => {}
+                    MoveDecision::Buffered { .. } => {
+                        debug!(
+                            "Move seq {:?} from {} held in reorder buffer ({} pending)",
+                            seq,
+                            self.username,
+                            self.move_order.buffered(&player_key)
+                        );
+                        return;
+                    }
+                    MoveDecision::Duplicate => {
+                        debug!("Duplicate move seq {:?} from {} dropped", seq, self.username);
+                        return;
+                    }
+                    MoveDecision::Retransmit(missing) => {
+                        warn!(
+                            "Moves {:?} missing from {} after reorder window",
+                            missing,
+                            self.username
+                        );
+                        return;
+                    }
+                }
+
+                let Some(db_pool) = self.db_pool.clone() else {
+                    self.reject_move(ctx, "Move persistence unavailable".to_string());
+                    return;
+                };
+                let Ok(game_id) = Uuid::parse_str(&self.game_id) else {
+                    self.reject_move(ctx, "Invalid game id".to_string());
+                    return;
+                };
+                let player_id = self.player_id;
+                let username = self.username.clone();
+                let redis = self.redis.clone();
+                let game_id_str = self.game_id.clone();
+                let recipient: Recipient<WsMessage> = ctx.address().recipient();
+                let uci = format!("{from}{to}");
+                let move_at_ms = now_ms;
+
+                let fut = async move {
+                    service::games::GameService::make_move(
+                        &db_pool,
+                        game_id,
+                        player_id,
+                        dto::games::MakeMoveRequest { chess_move: uci },
+                    )
+                    .await
+                };
+                let actor_fut = actix::fut::wrap_future(fut).map(
+                    move |result, act: &mut WsSession, ctx| match result {
+                        Ok(game) => {
+                            // BE-149: derive clocks on the server from move
+                            // timestamps; client Clock frames are never used.
+                            if !act.clocks_initialized {
+                                let initial = game.time_control.max(0) as u64 * 1000;
+                                act.white_time_ms = initial;
+                                act.black_time_ms = initial;
+                                act.last_move_ms = move_at_ms;
+                                act.clocks_initialized = true;
+                            } else {
+                                let elapsed = move_at_ms.saturating_sub(act.last_move_ms);
+                                if game.white_player_id == player_id {
+                                    act.white_time_ms = act.white_time_ms.saturating_sub(elapsed);
+                                } else {
+                                    act.black_time_ms = act.black_time_ms.saturating_sub(elapsed);
+                                }
+                                act.last_move_ms = move_at_ms;
+                            }
+
+                            let authoritative = WsMessage::Move {
+                                from: from.clone(),
+                                to: to.clone(),
+                                san: san.clone(),
+                                fen: game.current_fen.clone(),
+                                seq,
+                            };
+                            act.lobby.do_send(Broadcast {
+                                game_id: game_id_str.clone(),
+                                message: authoritative.clone(),
+                            });
+                            act.redis
+                                .publish_fire_and_forget(&game_id_str, &authoritative);
+
+                            let clock = WsMessage::Clock {
+                                white: (act.white_time_ms / 1000) as u32,
+                                black: (act.black_time_ms / 1000) as u32,
+                            };
+                            act.redis.publish_fire_and_forget(&game_id_str, &clock);
+                            let _ = ctx.address().try_send(clock);
+
+                            if !matches!(game.result, dto::games::GameResult::InProgress) {
+                                act.redis.publish_fire_and_forget(
+                                    &game_id_str,
+                                    &WsMessage::End {
+                                        result: format!("{:?}", game.result),
+                                        final_fen: game.current_fen.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Rejected WS move from {}: {}", username, e);
+                            let _ = recipient.do_send(WsMessage::Error {
+                                code: 400,
+                                message: format!("Illegal move: {e}"),
+                            });
+                        }
+                    },
+                );
+                ctx.spawn(actor_fut);
+            }
+            WsMessage::Resign => {
+                let Some(db_pool) = self.db_pool.clone() else {
+                    self.reject_move(ctx, "Move persistence unavailable".to_string());
+                    return;
+                };
+                let Ok(game_id) = Uuid::parse_str(&self.game_id) else {
+                    return;
+                };
+                let player_id = self.player_id;
+                let redis = self.redis.clone();
+                let game_id_str = self.game_id.clone();
+                let fut = async move {
+                    service::games::GameService::abandon_game(&db_pool, game_id, player_id).await
+                };
+                let actor_fut = actix::fut::wrap_future(fut).map(
+                    move |result, _act: &mut WsSession, _ctx| match result {
+                        Ok(game) => {
+                            redis.publish_fire_and_forget(
+                                &game_id_str,
+                                &WsMessage::End {
+                                    result: "resignation".to_string(),
+                                    final_fen: game.current_fen,
+                                },
+                            );
+                        }
+                        Err(e) => warn!("Failed to resign game {}: {}", game_id_str, e),
+                    },
+                );
+                ctx.spawn(actor_fut);
+            }
+            WsMessage::Clock { .. } | WsMessage::End { .. } => {
+                // BE-149/BE-150: clients never dictate clocks or results.
+                warn!("Ignoring player-supplied Clock/End frame in game {}", self.game_id);
             }
             WsMessage::Eval { .. } => {
                 // Evaluation updates are spectator-facing only; skip the
                 // player lobby entirely and go straight to Redis.
-                self.redis.publish_fire_and_forget(&self.game_id, &ws_msg);
+                self.redis
+                    .publish_fire_and_forget(&self.game_id, &ws_msg);
             }
             _ => {
                 // Chat/SpectatorCount/ReconnectToken/Error aren't expected
@@ -731,6 +932,23 @@ impl WsSession {
                 // stay tolerant of client/version skew.
             }
         }
+    }
+
+    fn reject_move(&self, ctx: &mut ws::WebsocketContext<Self>, message: String) {
+        let _ = ctx.address().try_send(WsMessage::Error {
+            code: 400,
+            message,
+        });
+    }
+
+    /// Publish a player event to the in-process lobby and to Redis.
+    fn fan_out(&self, ws_msg: WsMessage) {
+        self.lobby.do_send(Broadcast {
+            game_id: self.game_id.clone(),
+            message: ws_msg.clone(),
+        });
+        // Single publish per move/clock/end event, non-blocking.
+        self.redis.publish_fire_and_forget(&self.game_id, &ws_msg);
     }
 
     /// Spectator-originated message handling. Only chat is accepted, and it
@@ -872,12 +1090,15 @@ pub async fn ws_route(
     lobby: web::Data<Addr<LobbyState>>,
     redis: web::Data<RedisBroadcaster>,
     connection_tracker: web::Data<Addr<ConnectionStateTracker>>,
+    ticket_redis_pool: Option<web::Data<deadpool_redis::Pool>>,
+    db_pool: Option<web::Data<DbPool>>,
 ) -> Result<HttpResponse, Error> {
     let auth_header = req
         .headers()
         .get("Authorization")
         .and_then(|h| h.to_str().ok());
     let mut reconnect_token: Option<String> = None;
+    let mut ticket: Option<String> = None;
     let mut is_spectator = false;
 
     // Parse query string manually
@@ -887,6 +1108,7 @@ pub async fn ws_route(
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "reconnect" => reconnect_token = Some(value.to_string()),
+                    "ticket" => ticket = Some(value.to_string()),
                     "role" if value == "spectator" => is_spectator = true,
                     _ => {}
                 }
@@ -894,8 +1116,55 @@ pub async fn ws_route(
         }
     }
 
-    let claims = if let Some(ref reconnect_token_str) = reconnect_token {
-        // Validate reconnection token
+    let claims = if let Some(ticket) = ticket.as_deref() {
+        let pool = ticket_redis_pool
+            .as_ref()
+            .ok_or_else(|| ErrorInternalServerError("WebSocket ticket storage unavailable"))?;
+        let mut conn = pool
+            .get()
+            .await
+            .map_err(|_| ErrorInternalServerError("WebSocket ticket storage unavailable"))?;
+
+        // GET+DEL must be one indivisible Redis operation: concurrent upgrade
+        // requests presenting the same ticket can result in only one success.
+        let ticket_key = format!("ws_ticket:{}", ticket);
+        let claims_json: Option<String> = ::redis::Script::new(
+            "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value",
+        )
+        .key(ticket_key)
+        .invoke_async(&mut conn)
+        .await
+        .map_err(|_| ErrorInternalServerError("Failed to consume WebSocket ticket"))?;
+
+        let claims_json =
+            claims_json.ok_or_else(|| ErrorUnauthorized("Invalid or expired WebSocket ticket"))?;
+        let claims: Claims = serde_json::from_str(&claims_json)
+            .map_err(|_| ErrorUnauthorized("Invalid WebSocket ticket"))?;
+        if claims.token_type != TokenType::Access {
+            return Err(ErrorUnauthorized("Invalid WebSocket ticket"));
+        }
+        if let Some(reconnect_token) = reconnect_token.as_deref() {
+            match validate_reconnect_token(reconnect_token) {
+                Ok(reconnect_claims)
+                    if reconnect_claims.user_id == claims.user_id
+                        && reconnect_claims.player_id == claims.player_id =>
+                {
+                    reconnect_claims
+                }
+                Ok(_) => {
+                    return Err(ErrorUnauthorized(
+                        "WebSocket ticket does not match reconnect token",
+                    ));
+                }
+                // A valid, newly-issued ticket is sufficient for reconnecting
+                // when the older short-lived reconnect token has expired.
+                Err(_) => claims,
+            }
+        } else {
+            claims
+        }
+    } else if let Some(ref reconnect_token_str) = reconnect_token {
+        // Preserve reconnect-token-only clients predating WebSocket tickets.
         validate_reconnect_token(reconnect_token_str)?
     } else {
         // Validate regular JWT token from header
@@ -913,7 +1182,12 @@ pub async fn ws_route(
     let game_id = req.match_info().get("game_id").unwrap_or("").to_string();
     let session_id = Uuid::new_v4().to_string();
 
-    ws::start(
+    // BE-200: cap frame and message size to 16 KiB — well above the largest
+    // legitimate chess message (full board sync) and far below the default
+    // that would let a client allocate unbounded server memory.
+    const MAX_WS_FRAME_SIZE: usize = 16 * 1024; // 16 KiB
+
+    ws::WsResponseBuilder::new(
         WsSession {
             game_id,
             lobby: lobby.get_ref().clone(),
@@ -927,10 +1201,21 @@ pub async fn ws_route(
             session_id,
             is_spectator,
             redis_sub_task: None,
+            move_order: MoveOrderGuard::new(),
+            db_pool: db_pool.map(|p| p.get_ref().clone()),
+            white_time_ms: 0,
+            black_time_ms: 0,
+            last_move_ms: 0,
+            clocks_initialized: false,
+            session_limiter: crate::rate_limiter::SessionRateLimiter::new(
+                crate::rate_limiter::SessionRateLimitConfig::default(),
+            ),
         },
         &req,
         stream,
     )
+    .frame_size(MAX_WS_FRAME_SIZE)
+    .start()
 }
 
 /// Validate access token

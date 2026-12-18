@@ -1,0 +1,99 @@
+name: Verify PostgreSQL Backup Restore
+
+on:
+  schedule:
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-backup-restore
+  cancel-in-progress: false
+
+jobs:
+  restore-latest:
+    name: Restore latest backup into scratch database
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: knightverse_restore_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      BACKUP_S3_URI: ${{ secrets.BACKUP_S3_URI }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ENDPOINT_URL: ${{ secrets.AWS_ENDPOINT_URL }}
+
+    steps:
+      - name: Check backup configuration
+        id: cfg
+        run: |
+          if [ -z "$BACKUP_S3_URI" ]; then
+            echo "::notice::BACKUP_S3_URI is not configured; skipping the restore drill."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.cfg.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        if: steps.cfg.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Resolve latest backup
+        if: steps.cfg.outputs.configured == 'true'
+        id: backup
+        run: |
+          set -euo pipefail
+          : "$BACKUP_S3_URI"
+          LATEST_KEY="$(aws s3 ls "$BACKUP_S3_URI/daily/" --recursive \
+            | awk '{print $4}' \
+            | grep '\.dump\.gz$' \
+            | sort -r \
+            | head -n 1)"
+          test -n "$LATEST_KEY"
+          echo "key=$LATEST_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Download backup and checksum
+        if: steps.cfg.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          aws s3 cp "$BACKUP_S3_URI/${{ steps.backup.outputs.key }}" backup.dump.gz
+          aws s3 cp "$BACKUP_S3_URI/${{ steps.backup.outputs.key }}.sha256" backup.sha256
+          echo "$(cat backup.sha256)  backup.dump.gz" | sha256sum -c -
+
+      - name: Restore into scratch database
+        if: steps.cfg.outputs.configured == 'true'
+        run: |
+          TARGET_DATABASE_URL=postgres://postgres:postgres@localhost:5432/knightverse_restore_test \
+          BACKUP_FILE=backup.dump.gz \
+          bash backend/scripts/restore_postgres.sh
+
+      - name: Smoke-test restored schema
+        if: steps.cfg.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          TABLE_COUNT="$(psql postgres://postgres:postgres@localhost:5432/knightverse_restore_test \
+            -Atc "select count(*) from information_schema.tables where table_schema = 'public'")"
+          test "$TABLE_COUNT" -gt 0
+          echo "restored schema contains $TABLE_COUNT tables"

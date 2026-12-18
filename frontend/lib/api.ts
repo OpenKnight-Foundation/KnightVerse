@@ -7,6 +7,8 @@
  * `process.env` directly.
  */
 
+import { getSessionAccessToken } from "@/lib/sessionToken";
+
 /**
  * Returns `value` unless it is unset or empty.
  *
@@ -21,7 +23,7 @@ function withDefault(value: string | undefined, fallback: string): string {
 }
 
 /** Backend / game-server base URL (REST + WebSocket) */
-export const API_BASE = withDefault(process.env.NEXT_PUBLIC_API_URL, "http://localhost:8000");
+export const API_BASE = withDefault(process.env.NEXT_PUBLIC_API_URL, "http://localhost:8080");
 
 /** Derive the WebSocket base from the HTTP base automatically */
 export const WS_BASE = API_BASE.replace(/^http/, "ws");
@@ -51,6 +53,40 @@ export const NETWORK_PASSPHRASE = withDefault(
 export const IPFS_GATEWAY = withDefault(
   process.env.NEXT_PUBLIC_IPFS_GATEWAY,
   "https://gateway.pinata.cloud",
+);
+
+/** Staking / Escrow / NFT / Puzzle Contract IDs */
+export const CONTRACT_STAKING = withDefault(
+  process.env.NEXT_PUBLIC_STAKING_ESCROW_ADDRESS,
+  "",
+);
+export const CONTRACT_YIELD_STAKING = withDefault(
+  process.env.NEXT_PUBLIC_YIELD_STAKING_CONTRACT_ID,
+  "",
+);
+export const CONTRACT_GAME = withDefault(
+  process.env.NEXT_PUBLIC_GAME_CONTRACT_ID,
+  "",
+);
+export const CONTRACT_GAME_ESCROW = withDefault(
+  process.env.NEXT_PUBLIC_CONTRACT_GAME_ESCROW,
+  "",
+);
+export const CONTRACT_ELO_REGISTRY = withDefault(
+  process.env.NEXT_PUBLIC_CONTRACT_ELO_REGISTRY,
+  "",
+);
+export const CONTRACT_TOURNAMENT = withDefault(
+  process.env.NEXT_PUBLIC_CONTRACT_TOURNAMENT,
+  "",
+);
+export const CONTRACT_AI_NFT = withDefault(
+  process.env.NEXT_PUBLIC_CONTRACT_AI_NFT,
+  "",
+);
+export const CONTRACT_TITLE_BADGE = withDefault(
+  process.env.NEXT_PUBLIC_CONTRACT_TITLE_BADGE,
+  "",
 );
 
 // ── Retry / Backoff (#FE-75) ─────────────────────────────────────────────────
@@ -172,10 +208,14 @@ export const endpoints = {
     register: () => `${API_BASE}/v1/auth/register`,
     logout: () => `${API_BASE}/v1/auth/logout`,
     refresh: () => `${API_BASE}/v1/auth/refresh`,
+    wsTicket: () => `${API_BASE}/v1/auth/ws-ticket`,
     sessions: () => `${API_BASE}/v1/auth/sessions`,
     revokeSession: (id: string) =>
       `${API_BASE}/v1/auth/sessions/${encodeURIComponent(id)}`,
     revokeAllSessions: () => `${API_BASE}/v1/auth/sessions/revoke-all`,
+    /** Password reset (BE-159). */
+    forgotPassword: () => `${API_BASE}/v1/auth/forgot-password`,
+    resetPassword: () => `${API_BASE}/v1/auth/reset-password`,
   },
 
   /** Matchmaking */
@@ -192,13 +232,24 @@ export const endpoints = {
 
   /** Games */
   games: {
-    live: () => `${API_BASE}/v1/games/live`,
+    // TODO(FE-101): uncomment once the backend implements GET /v1/games/live
+    // live: () => `${API_BASE}/v1/games/live`,
     /** Game socket — served by the backend at `/v1/ws/game/{game_id}`. */
     ws: (gameId: string) =>
       `${WS_BASE}/v1/ws/game/${encodeURIComponent(gameId)}`,
     spectate: (gameId: string) =>
-      `${WS_BASE}/v1/games/${encodeURIComponent(gameId)}/spectate`,
+      `${WS_BASE}/v1/ws/game/${encodeURIComponent(gameId)}?role=spectator`,
     archivePgn: () => `${API_BASE}/v1/games/archive-pgn`,
+    /**
+     * Backend-signed `claim_win` payload for a finished staked game (FE-163).
+     * The signing service itself is BE-151; until it is deployed this returns
+     * 404/501 and the claim UI hides itself.
+     */
+    winClaim: (gameId: string) =>
+      `${API_BASE}/v1/games/${encodeURIComponent(gameId)}/win-claim`,
+    /** Per-move engine evaluations for a finished game (BE-179). */
+    analysis: (gameId: string) =>
+      `${API_BASE}/v1/games/${encodeURIComponent(gameId)}/analysis`,
   },
 
   /** Enhanced game socket */
@@ -218,7 +269,14 @@ export const endpoints = {
      * issue before surfacing a count to users.
      */
     online: () => `${API_BASE}/v1/players/online`,
+    /** Public profile of any player by username (ratings, titles). */
+    profile: (username: string) =>
+      `${API_BASE}/v1/players/${encodeURIComponent(username)}`,
+    /** Recent games of any player by username. */
+    games: (username: string, limit = 10) =>
+      `${API_BASE}/v1/players/${encodeURIComponent(username)}/games?limit=${limit}`,
     export: () => `${API_BASE}/v1/players/me/export`,
+    preferences: () => `${API_BASE}/v1/players/me/preferences`,
     /**
      * Rating (ELO) history for a single player.
      *
@@ -237,14 +295,14 @@ export const endpoints = {
   /** Tournaments */
   /**
    * Tournaments — the backend mounts these under its JWT-protected
-   * `/api/v1/tournaments` scope. Only `register` exists server-side today;
+  * `/v1/tournaments` scope. Only `register` exists server-side today;
    * list/create follow the same scope (see BE-114).
    */
   tournaments: {
-    list: () => `${API_BASE}/api/v1/tournaments`,
-    create: () => `${API_BASE}/api/v1/tournaments`,
+    list: () => `${API_BASE}/v1/tournaments`,
+    create: () => `${API_BASE}/v1/tournaments`,
     register: (id: string) =>
-      `${API_BASE}/api/v1/tournaments/${encodeURIComponent(id)}/register`,
+      `${API_BASE}/v1/tournaments/${encodeURIComponent(id)}/register`,
   },
 
   /** Horizon */
@@ -253,9 +311,121 @@ export const endpoints = {
       `${HORIZON_URL}/transactions/${encodeURIComponent(hash)}`,
   },
 
+  /** Opening explorer — next-move statistics for a FEN (BE-178). */
+  openings: {
+    explorer: (fen: string) =>
+      `${API_BASE}/v1/openings/explorer?fen=${encodeURIComponent(fen)}`,
+  },
+
+  /** Leaderboard (BE-158) */
+  leaderboard: {
+    list: (params: { timeControl?: string; page?: number; pageSize?: number } = {}) => {
+      const q = new URLSearchParams();
+      if (params.timeControl) q.set("time_control", params.timeControl);
+      if (params.page) q.set("page", String(params.page));
+      if (params.pageSize) q.set("page_size", String(params.pageSize));
+      const qs = q.toString();
+      return `${API_BASE}/v1/leaderboard${qs ? `?${qs}` : ""}`;
+    },
+  },
+
+  /** In-app notifications (BE-163) */
+  notifications: {
+    list: () => `${API_BASE}/v1/notifications`,
+    markRead: (id: string) =>
+      `${API_BASE}/v1/notifications/${encodeURIComponent(id)}/read`,
+    markAllRead: () => `${API_BASE}/v1/notifications/read-all`,
+    ws: () => `${WS_BASE}/v1/ws/notifications`,
+  },
+
+  /** Guilds (#FE-108 / #1349) */
+  guilds: {
+    detail: (id: string) => `${API_BASE}/v1/guilds/${encodeURIComponent(id)}`,
+  },
+
   /** Puzzles (#FE-68) */
   puzzles: {
     list: () => `${API_BASE}/v1/puzzles`,
     submit: () => `${API_BASE}/v1/puzzles/submit`,
   },
+
+  season: {
+    status: () => `${API_BASE}/v1/season`,
+    standings: () => `${API_BASE}/v1/season/standings`,
+    claimable: () => `${API_BASE}/v1/season/claimable`,
+    claim: () => `${API_BASE}/v1/season/claim`,
+  },
 } as const;
+
+/**
+ * Request a fresh, short-lived single-use ticket before opening a browser
+ * WebSocket (which cannot set an Authorization header).
+ */
+export async function requestWebSocketTicket(accessToken?: string | null): Promise<string> {
+  const token = accessToken ?? getSessionAccessToken();
+  if (!token) {
+    throw new Error("Sign in before connecting to a game socket");
+  }
+
+  const response = await fetch(endpoints.auth.wsTicket(), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    throw new Error(`WebSocket ticket request failed (${response.status})`);
+  }
+
+  const body: unknown = await response.json();
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    typeof (body as Record<string, unknown>).ticket !== "string"
+  ) {
+    throw new Error("WebSocket ticket response was invalid");
+  }
+  return (body as { ticket: string }).ticket;
+}
+
+// ── Auth-aware fetch (#FE-95) ────────────────────────────────────────────────
+
+/**
+ * Callbacks the helper needs to interact with the auth context without
+ * importing React (which would pull in hooks into a plain module).
+ */
+export interface AuthFetchDeps {
+  getToken: () => string | null;
+  refresh: () => Promise<void>;
+  logout: () => Promise<void>;
+}
+
+/**
+ * Fetch wrapper that:
+ *  1. Injects the current bearer token automatically.
+ *  2. On a 401, calls `refresh()` once and retries the request.
+ *  3. If the retry is still 401 (token truly revoked), calls `logout()`.
+ *
+ * All other network / server errors are passed through so callers can handle
+ * them. Non-authenticated routes should keep using `fetchWithRetry` directly.
+ */
+export async function authFetch(
+  url: string,
+  options: RequestInit = {},
+  deps: AuthFetchDeps,
+): Promise<Response> {
+  const token = deps.getToken();
+  const headers = new Headers(options.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  const res = await fetchWithRetry(url, { ...options, headers });
+
+  if (res.status !== 401) return res;
+
+  // One refresh attempt then retry.
+  await deps.refresh();
+  const newToken = deps.getToken();
+  if (newToken) headers.set("Authorization", `Bearer ${newToken}`);
+
+  const retried = await fetchWithRetry(url, { ...options, headers });
+  if (retried.status === 401) await deps.logout();
+  return retried;
+}

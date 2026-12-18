@@ -4,10 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+async-trait = "0.1"
 dotenv = "0.15.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-actix-web = "0.7"
+# BE-183: optional OTLP trace export, enabled by OTEL_EXPORTER_OTLP_ENDPOINT.
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = "0.32"
 actix-web = "4"
 actix = "0.13"
 actix-web-actors = "4"
@@ -30,6 +36,10 @@ matchmaking = { path = "../matchmaking" }
 error = { path = "../error" }
 security = { path = "../security" }
 chess = { path = "../chess" }
+# BE-135: workspace crates that were built but never called from the API.
+archiving = { path = "../archiving" }
+pairing = { path = "../pairing" }
+move_protocol = { path = "../move_protocol" }
 engine = { path = "../engine" }
 challenge = { path = "../challenge" }
 actix-cors = "0.7.0"
@@ -40,10 +50,11 @@ db_entity = { path = "../db/entity" }
 actix-governor = "0.5"
 st_core = { path = "../st_core", features = ["api"] }
 migration = { path = "../db/migrations" }
+tournament = { path = "../tournament" }
 
 # For Redis Pub/Sub in WebSocket
-redis = { version = "0.24", features = ["tokio-comp", "json"] }
-deadpool-redis = "0.14"
+redis = { version = "0.27", features = ["tokio-comp", "json"] }
+deadpool-redis = "0.18"
 tokio = { version = "1", features = ["full"] }
 
 # For the optional OpenAI chat-moderation pass (BE-76). Already in the
@@ -63,10 +74,10 @@ rand = "0.8"
 hex = "0.4"
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.31", features = ["testing"] }
 tokio = { version = "1", features = ["full"] }
 actix-rt = "2.9"
 awc = "3"
 actix-test = "0.1"
 sha2 = "0.10"
 sea-orm = { version = "1.1.0", features = ["sqlx-sqlite", "mock"] }
-

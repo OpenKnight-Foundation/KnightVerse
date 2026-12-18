@@ -1,6 +1,11 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect } from "react";
+import React, { createContext, useContext, useState, useEffect, useMemo } from "react";
+import {
+  fetchPlayerPreferences,
+  savePlayerPreferences,
+} from "@/services/playerPreferencesService";
+import { useAuth } from "@/context/authContext";
 
 export type PieceInputMethod = "drag" | "click" | "both";
 export type AutoQueenMode = "always" | "prompt" | "premoves";
@@ -27,6 +32,7 @@ export interface GamePreferences {
    * explicit appearance setting so only one implementation is live by default.
    */
   boardRenderer: BoardRenderer;
+  keyboardShortcutsEnabled: boolean;
 }
 
 export const DEFAULT_PREFERENCES: GamePreferences = {
@@ -42,6 +48,7 @@ export const DEFAULT_PREFERENCES: GamePreferences = {
   ttsVolume: 80,
   ttsRate: 1,
   boardRenderer: "2d",
+  keyboardShortcutsEnabled: true,
 };
 
 const STORAGE_KEY = "knightverse_game_preferences";
@@ -67,7 +74,14 @@ export const GamePreferencesProvider: React.FC<{
   );
   const [mounted, setMounted] = useState(false);
 
+  const { accessToken, refreshToken, logout } = useAuth();
+  const authDeps = useMemo(
+    () => ({ getToken: () => accessToken, refresh: refreshToken, logout }),
+    [accessToken, refreshToken, logout],
+  );
+
   useEffect(() => {
+    let active = true;
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
@@ -78,7 +92,29 @@ export const GamePreferencesProvider: React.FC<{
       // ignore malformed storage
     }
     setMounted(true);
-  }, []);
+
+    void fetchPlayerPreferences(authDeps)
+      .then((saved) => {
+        const game = saved?.game;
+        if (!active || !game || typeof game !== "object" || Array.isArray(game)) {
+          return;
+        }
+        const next = { ...DEFAULT_PREFERENCES, ...game };
+        setPreferences(next);
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // storage unavailable
+        }
+      })
+      .catch((error) => {
+        console.warn("Could not load game preferences from the backend:", error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authDeps]);
 
   const setPreference = <K extends keyof GamePreferences>(
     key: K,
@@ -92,6 +128,9 @@ export const GamePreferencesProvider: React.FC<{
         } catch {
           // storage unavailable
         }
+        void savePlayerPreferences({ game: next }, authDeps).catch((error) => {
+          console.warn("Could not sync game preferences:", error);
+        });
       }
       return next;
     });
@@ -105,6 +144,9 @@ export const GamePreferencesProvider: React.FC<{
       } catch {
         // storage unavailable
       }
+      void savePlayerPreferences({ game: DEFAULT_PREFERENCES }, authDeps).catch((error) => {
+        console.warn("Could not sync reset game preferences:", error);
+      });
     }
   };
 

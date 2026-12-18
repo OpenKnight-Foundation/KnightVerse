@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import signal
 import subprocess
 import time
@@ -31,8 +30,21 @@ from gpu_worker.worker import GPUAnalysisWorker
 from gpu_worker.opening_book import OpeningBook
 from gpu_worker.maia_worker import MaiaWorker
 from gpu_worker.maia_config import MaiaConfig
+from gpu_worker.settings import Settings, load_settings
 
 logger = logging.getLogger("KnightVerse.WorkerPool")
+
+# Workers in these states must never receive new analysis work.
+_UNASSIGNABLE_WORKER_STATUSES = {"error", "offline", "shutting_down"}
+
+
+def _is_worker_assignable(worker: Any) -> bool:
+    """Return False when a worker is in an errored or offline state."""
+    status = getattr(worker, "status", None)
+    if status is None:
+        return True
+    status_value = status.value if hasattr(status, "value") else status
+    return str(status_value).lower() not in _UNASSIGNABLE_WORKER_STATUSES
 
 # Prometheus Metrics for AI Worker Pool
 WORKER_COUNT = Gauge('ai_worker_pool_size', 'Number of active AI workers in the pool')
@@ -395,7 +407,8 @@ class AutoscalingWorkerPool:
                 indexed_candidates = [
                     (index, worker)
                     for index, worker in enumerate(self._workers)
-                    if (worker.load + self._reservations[index])
+                    if _is_worker_assignable(worker)
+                    and (worker.load + self._reservations[index])
                     < worker.config.max_concurrent_analyses
                 ]
                 if indexed_candidates:
@@ -422,6 +435,7 @@ class AutoscalingWorkerPool:
                     (index, worker)
                     for index, worker in enumerate(self._maia_workers)
                     if worker.config.maia_models[0].elo == elo
+                    and _is_worker_assignable(worker)
                     and (worker.load + self._maia_reservations[index])
                     < worker.config.max_concurrent_analyses
                 ]
@@ -471,24 +485,26 @@ class WorkerPool(AutoscalingWorkerPool):
 # Configuration
 # ---------------------------------------------------------------------------
 
-_DEFAULT_ENGINES: dict[str, dict] = {
-    "stockfish": {
-        "engine_path": os.environ.get(
-            "STOCKFISH_PATH", "stockfish"
-        ),
-        "threads": int(os.environ.get("STOCKFISH_THREADS", "2")),
-        "hash_mb": int(os.environ.get("STOCKFISH_HASH_MB", "256")),
-    },
-    "lc0": {
-        "engine_path": os.environ.get("LC0_PATH", "lc0"),
-        "weights": os.environ.get("LC0_WEIGHTS", ""),
-    },
-    "berserk": {
-        "engine_path": os.environ.get("BERSERK_PATH", "stockfish"),
-        "threads": int(os.environ.get("BERSERK_THREADS", "2")),
-        "hash_mb": int(os.environ.get("BERSERK_HASH_MB", "256")),
-    },
-}
+def default_engine_configs(settings: Settings | None = None) -> dict[str, dict]:
+    """Build ensemble engine settings from validated startup configuration."""
+
+    settings = settings or load_settings()
+    return {
+        "stockfish": {
+            "engine_path": settings.stockfish_path,
+            "threads": settings.stockfish_threads,
+            "hash_mb": settings.stockfish_hash_mb,
+        },
+        "lc0": {
+            "engine_path": settings.lc0_path,
+            "weights": settings.lc0_weights,
+        },
+        "berserk": {
+            "engine_path": settings.berserk_path,
+            "threads": settings.berserk_threads,
+            "hash_mb": settings.berserk_hash_mb,
+        },
+    }
 
 DEFAULT_DEPTH = 18
 DEFAULT_TIMEOUT_S = 10.0
@@ -543,8 +559,9 @@ class EnsembleEvaluator:
         engine_configs: Optional[dict[str, dict]] = None,
         *,
         max_concurrent: int = 3,
+        settings: Settings | None = None,
     ) -> None:
-        self._configs = engine_configs or _DEFAULT_ENGINES
+        self._configs = engine_configs or default_engine_configs(settings)
         self._semaphore = asyncio.Semaphore(max_concurrent)
 
     # -- public async API --------------------------------------------------

@@ -8,6 +8,7 @@ dependencies = [
     "chess>=1.10",
     "numpy>=1.24",
     "pydantic>=2.0",
+    "pydantic-settings>=2.0",
     "psutil>=5.9",
     "prometheus-client>=0.17.0",
     "redis>=4.5.0",
@@ -26,11 +27,19 @@ dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "pytest-cov>=4.0",
+    "jsonschema>=4.0",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+ignore_missing_imports = false
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+show_error_codes = true
 
 [tool.setuptools]
 packages = ["gpu_worker"]

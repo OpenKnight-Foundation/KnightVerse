@@ -2,11 +2,15 @@ use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env,
+    Address, BytesN, Env,
 };
 
 const STAKE: i128 = 1_000;
 const START_TS: u64 = 1_000_000;
+
+fn evidence_hash(env: &Env) -> BytesN<32> {
+    BytesN::from_array(env, &[42u8; 32])
+}
 
 struct TestContext {
     env: Env,
@@ -93,7 +97,7 @@ fn fund_default_escrow(ctx: &TestContext, match_id: u64) {
 }
 
 fn dispute_default_escrow(ctx: &TestContext, match_id: u64) {
-    client(ctx).dispute_match(&match_id, &ctx.player_a);
+    client(ctx).dispute_match(&match_id, &ctx.player_a, &evidence_hash(&ctx.env));
 }
 
 // =============================================================================
@@ -305,6 +309,75 @@ fn test_dispute_opens_arbitration_and_fallback_windows() {
         START_TS + ARBITRATION_WINDOW_SECS
     );
     assert_eq!(escrow.fallback_deadline, START_TS + FALLBACK_TIMEOUT_SECS);
+    assert_eq!(escrow.evidence_hash, evidence_hash(&ctx.env));
+}
+
+#[test]
+fn test_replace_unresponsive_arbiter_before_voting() {
+    let ctx = setup();
+    let match_id = 40u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+    dispute_default_escrow(&ctx, match_id);
+
+    let replacement = ctx.outsider.clone();
+    client(&ctx).replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_2, &replacement);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.arbiter_2, replacement);
+    assert!(client(&ctx)
+        .try_vote(&match_id, &ctx.arbiter_2, &VoteChoice::PlayerA)
+        .is_err());
+
+    client(&ctx).vote(&match_id, &replacement, &VoteChoice::PlayerA);
+    assert_eq!(
+        client(&ctx).get_vote(&match_id, &replacement),
+        Some(VoteChoice::PlayerA)
+    );
+    assert_eq!(client(&ctx).get_escrow(&match_id).unwrap().votes_for_a, 1);
+}
+
+#[test]
+fn test_replace_arbiter_rejects_invalid_cases() {
+    let ctx = setup();
+    let match_id = 41u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+
+    // Not disputed yet.
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_1, &ctx.outsider)
+        .is_err());
+
+    dispute_default_escrow(&ctx, match_id);
+
+    // Non-admin, unknown outgoing arbiter, duplicate panel member, and player.
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.player_a, &ctx.arbiter_1, &ctx.outsider)
+        .is_err());
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.outsider, &ctx.arbiter_1)
+        .is_err());
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_1, &ctx.arbiter_3)
+        .is_err());
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_1, &ctx.player_b)
+        .is_err());
+
+    // An arbiter who has voted cannot be replaced.
+    client(&ctx).vote(&match_id, &ctx.arbiter_1, &VoteChoice::PlayerA);
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_1, &ctx.outsider)
+        .is_err());
+
+    // The deadline must not be extended and replacement is blocked after it.
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + ARBITRATION_WINDOW_SECS);
+    assert!(client(&ctx)
+        .try_replace_arbiter(&match_id, &ctx.admin, &ctx.arbiter_2, &ctx.outsider)
+        .is_err());
 }
 
 #[test]
@@ -315,10 +388,10 @@ fn test_only_participant_or_admin_can_dispute() {
     fund_default_escrow(&ctx, match_id);
 
     assert!(client(&ctx)
-        .try_dispute_match(&match_id, &ctx.outsider)
+        .try_dispute_match(&match_id, &ctx.outsider, &evidence_hash(&ctx.env))
         .is_err());
     // Admin may raise the dispute as well.
-    client(&ctx).dispute_match(&match_id, &ctx.admin);
+    client(&ctx).dispute_match(&match_id, &ctx.admin, &evidence_hash(&ctx.env));
     assert_eq!(
         client(&ctx).get_escrow(&match_id).unwrap().status,
         EscrowStatus::Disputed
@@ -333,7 +406,7 @@ fn test_dispute_requires_funded_escrow() {
 
     // Not funded yet — cannot dispute.
     assert!(client(&ctx)
-        .try_dispute_match(&match_id, &ctx.player_a)
+        .try_dispute_match(&match_id, &ctx.player_a, &evidence_hash(&ctx.env))
         .is_err());
 }
 
@@ -364,13 +437,29 @@ fn test_settle_blocked_while_disputed() {
 // =============================================================================
 
 #[test]
-fn test_admin_fast_path_settle_transfers_pot() {
+fn test_admin_fast_path_settle_waits_for_challenge_window() {
     let ctx = setup();
     let match_id = 21u64;
     create_default_escrow(&ctx, match_id);
     fund_default_escrow(&ctx, match_id);
 
     client(&ctx).settle_match(&match_id, &ctx.admin, &ctx.player_b);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::PendingPayout);
+    assert_eq!(
+        escrow.pending_winner,
+        PendingWinner::Winner(ctx.player_b.clone())
+    );
+    assert_eq!(escrow.claimable_at, START_TS + SETTLEMENT_CHALLENGE_SECS);
+    assert!(client(&ctx).try_release_payout(&match_id).is_err());
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + SETTLEMENT_CHALLENGE_SECS);
+    client(&ctx).release_payout(&match_id);
 
     assert_eq!(balance_of(&ctx, &ctx.player_b), STAKE * 2);
     assert_eq!(balance_of(&ctx, &ctx.player_a), 0);
@@ -685,4 +774,107 @@ fn test_events_emitted_across_dispute_lifecycle() {
     client(&ctx).resolve_dispute(&match_id, &ctx.player_b);
     // `payout` + `resolved` at minimum.
     assert!(ctx.env.events().all().len() >= before_resolve + 2);
+}
+
+// =============================================================================
+// FUNDING DEADLINE & SETTLEMENT CHALLENGE WINDOW
+// =============================================================================
+
+/// Number of events the escrow contract has emitted so far in this test.
+fn escrow_event_count(ctx: &TestContext) -> usize {
+    ctx.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, _, _)| *contract == ctx.contract_id)
+        .count()
+}
+
+#[test]
+fn test_cancel_half_funded_escrow_after_deadline() {
+    let ctx = setup();
+    let match_id = 60u64;
+    create_default_escrow(&ctx, match_id);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.funding_deadline, START_TS + FUNDING_DEADLINE_SECS);
+
+    token_admin(&ctx).mint(&ctx.player_a, &STAKE);
+    client(&ctx).fund_escrow(&match_id, &ctx.player_a);
+
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.player_a)
+        .is_err());
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + FUNDING_DEADLINE_SECS);
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.outsider)
+        .is_err());
+
+    // Count only the escrow's own events: the refund also emits a token
+    // `transfer` event from the token contract.
+    let before_cancel = escrow_event_count(&ctx);
+    client(&ctx).cancel_unfunded(&match_id, &ctx.admin);
+    assert_eq!(escrow_event_count(&ctx), before_cancel + 1);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_a), STAKE);
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), 0);
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::Cancelled);
+    assert_eq!(escrow.pot, 0);
+    assert!(!escrow.funded_a && !escrow.funded_b);
+}
+
+#[test]
+fn test_fully_funded_escrow_cannot_be_cancelled() {
+    let ctx = setup();
+    let match_id = 61u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + FUNDING_DEADLINE_SECS);
+    assert!(client(&ctx)
+        .try_cancel_unfunded(&match_id, &ctx.player_a)
+        .is_err());
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+    assert_eq!(
+        client(&ctx).get_escrow(&match_id).unwrap().status,
+        EscrowStatus::Funded
+    );
+}
+
+#[test]
+fn test_dispute_during_settlement_window_blocks_payout() {
+    let ctx = setup();
+    let match_id = 62u64;
+    create_default_escrow(&ctx, match_id);
+    fund_default_escrow(&ctx, match_id);
+
+    client(&ctx).settle_match(&match_id, &ctx.admin, &ctx.player_b);
+    let claimable_at = client(&ctx).get_escrow(&match_id).unwrap().claimable_at;
+
+    ctx.env.ledger().set_timestamp(START_TS + 1);
+    client(&ctx).dispute_match(&match_id, &ctx.player_a, &evidence_hash(&ctx.env));
+
+    let escrow = client(&ctx).get_escrow(&match_id).unwrap();
+    assert_eq!(escrow.status, EscrowStatus::Disputed);
+    assert_eq!(escrow.pending_winner, PendingWinner::None);
+    assert_eq!(escrow.claimable_at, 0);
+
+    ctx.env.ledger().set_timestamp(claimable_at);
+    assert!(client(&ctx).try_release_payout(&match_id).is_err());
+    assert_eq!(balance_of(&ctx, &ctx.contract_id), STAKE * 2);
+
+    client(&ctx).vote(&match_id, &ctx.arbiter_1, &VoteChoice::PlayerA);
+    client(&ctx).vote(&match_id, &ctx.arbiter_2, &VoteChoice::PlayerA);
+    client(&ctx).resolve_dispute(&match_id, &ctx.arbiter_3);
+
+    assert_eq!(balance_of(&ctx, &ctx.player_a), STAKE * 2);
+    assert_eq!(balance_of(&ctx, &ctx.player_b), 0);
 }

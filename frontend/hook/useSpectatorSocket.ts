@@ -6,7 +6,7 @@ import {
   createMockSpectatorGameState,
   getMockLiveGameById,
 } from "@/constants/mockLiveGames";
-import { WS_BASE, endpoints } from "@/lib/api";
+import { endpoints, requestWebSocketTicket } from "@/lib/api";
 
 export type SpectatorStatus =
   | "idle"
@@ -36,9 +36,25 @@ export interface SpectatorGameState {
   result?: "1-0" | "0-1" | "1/2-1/2";
 }
 
+export interface SpectatorChatMessage {
+  id: number;
+  user: string;
+  message: string;
+  receivedAt: number;
+}
+
+export interface SpectatorChatNotice {
+  kind: "rejected" | "filtered";
+  message: string;
+}
+
 interface UseSpectatorSocketReturn {
   status: SpectatorStatus;
   gameState: SpectatorGameState | null;
+  chatMessages: SpectatorChatMessage[];
+  chatNotice: SpectatorChatNotice | null;
+  canSendChat: boolean;
+  sendChatMessage: (message: string) => boolean;
   disconnect: () => void;
   reconnect: () => void;
 }
@@ -73,8 +89,13 @@ function normalizeGameOverReason(reason: string): SpectatorGameState["status"] {
 export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketReturn {
   const [status, setStatus] = useState<SpectatorStatus>("idle");
   const [gameState, setGameState] = useState<SpectatorGameState | null>(null);
+  const [chatMessages, setChatMessages] = useState<SpectatorChatMessage[]>([]);
+  const [chatNotice, setChatNotice] = useState<SpectatorChatNotice | null>(null);
+  const [canSendChat, setCanSendChat] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const createWebSocketRef = useRef<((attemptReconnect: boolean) => Promise<WebSocket | null>) | null>(null);
+  const connectionRequestIdRef = useRef(0);
   const reconnectAttemptsRef = useRef(0);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -82,6 +103,7 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
   const isOnlineRef = useRef(typeof navigator !== "undefined" ? navigator.onLine : true);
   const chessRef = useRef(new Chess());
   const usingMockDataRef = useRef(false);
+  const nextChatMessageIdRef = useRef(0);
 
   const clearReconnectTimeout = useCallback(() => {
     if (reconnectTimeoutRef.current) {
@@ -117,36 +139,59 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
   }, []);
 
   const createWebSocket = useCallback(
-    (attemptReconnect = false): WebSocket | null => {
+    async (attemptReconnect = false): Promise<WebSocket | null> => {
       if (!gameId) {
         return null;
       }
 
+      const requestId = ++connectionRequestIdRef.current;
       if (getMockLiveGameById(gameId)) {
         bootstrapMockState(gameId);
         return null;
       }
 
       try {
-        const ws = new WebSocket(endpoints.games.spectate(gameId));
+        setStatus(attemptReconnect ? "reconnecting" : "connecting");
+        setCanSendChat(false);
+        const ticket = await requestWebSocketTicket();
+        if (requestId !== connectionRequestIdRef.current || isManualDisconnectRef.current) {
+          return null;
+        }
+        const socketUrl = new URL(endpoints.games.spectate(gameId));
+        socketUrl.searchParams.set("ticket", ticket);
+        const ws = new WebSocket(socketUrl.toString());
         wsRef.current = ws;
         usingMockDataRef.current = false;
-        setStatus(attemptReconnect ? "reconnecting" : "connecting");
 
         ws.onopen = () => {
+          if (wsRef.current !== ws) {
+            return;
+          }
           setStatus("connected");
+          setCanSendChat(true);
           reconnectAttemptsRef.current = 0;
           ws.send(JSON.stringify({ type: "sync", gameId }));
         };
 
         ws.onmessage = (event) => {
+          if (wsRef.current !== ws) {
+            return;
+          }
+
           try {
-            const data = JSON.parse(event.data) as
+            const frame = JSON.parse(event.data) as Record<string, unknown>;
+            const payload =
+              frame.payload !== null && typeof frame.payload === "object"
+                ? (frame.payload as Record<string, unknown>)
+                : frame;
+            const data = { ...payload, type: frame.type } as
               | (SpectatorGameState & { type: "sync" })
               | ({ type: "move"; fen?: string } & SpectatorMove)
               | { type: "clock"; whiteTime: number; blackTime: number }
               | { type: "spectator_count"; count: number }
-              | { type: "game_over"; result: "1-0" | "0-1" | "1/2-1/2"; reason: string };
+              | { type: "game_over"; result: "1-0" | "0-1" | "1/2-1/2"; reason: string }
+              | { type: "Chat"; user: string; message: string }
+              | { type: "Error"; code: number; message: string };
 
             switch (data.type) {
               case "sync": {
@@ -253,22 +298,61 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
                 );
                 break;
               }
+              case "Chat": {
+                if (typeof data.user !== "string" || typeof data.message !== "string") {
+                  break;
+                }
+
+                setChatMessages((previousMessages) => [
+                  ...previousMessages,
+                  {
+                    id: nextChatMessageIdRef.current++,
+                    user: data.user,
+                    message: data.message,
+                    receivedAt: Date.now(),
+                  },
+                ]);
+                break;
+              }
+              case "Error": {
+                if (typeof data.message !== "string") {
+                  break;
+                }
+
+                setChatNotice({
+                  kind: data.code === 4222 ? "filtered" : "rejected",
+                  message: data.message,
+                });
+                break;
+              }
             }
           } catch {
             setStatus("error");
+            setCanSendChat(false);
           }
         };
 
         ws.onerror = () => {
-          setStatus("error");
+          if (wsRef.current === ws) {
+            setStatus("error");
+            setCanSendChat(false);
+          }
         };
 
         ws.onclose = () => {
-          wsRef.current = null;
+          const isCurrentSocket = wsRef.current === ws;
+          if (isCurrentSocket) {
+            wsRef.current = null;
+            setCanSendChat(false);
+          }
 
           if (isManualDisconnectRef.current) {
             isManualDisconnectRef.current = false;
             setStatus("idle");
+            return;
+          }
+
+          if (!isCurrentSocket) {
             return;
           }
 
@@ -290,26 +374,64 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
           }, delay);
 
           reconnectTimerRef.current = setTimeout(() => {
-            if (status === "reconnecting") {
-              setStatus("reconnecting");
-            }
+            setStatus("reconnecting");
           }, RECONNECT_TIMEOUT);
         };
 
         return ws;
-      } catch {
+      } catch (error) {
+        if (requestId !== connectionRequestIdRef.current || isManualDisconnectRef.current) {
+          return null;
+        }
+        console.error("[SpectatorWebSocket] Failed to obtain ticket or create socket:", error);
         setStatus("error");
+        setCanSendChat(false);
+        if (!isManualDisconnectRef.current && reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS) {
+          const delay = calculateReconnectDelay(reconnectAttemptsRef.current);
+          reconnectTimeoutRef.current = setTimeout(() => {
+            reconnectAttemptsRef.current += 1;
+            void createWebSocketRef.current?.(true);
+          }, delay);
+        }
         return null;
       }
     },
-    [bootstrapMockState, calculateReconnectDelay, gameId, status],
+    [bootstrapMockState, calculateReconnectDelay, gameId],
   );
+  createWebSocketRef.current = createWebSocket;
+
+  const sendChatMessage = useCallback((message: string): boolean => {
+    const trimmedMessage = message.trim();
+    const socket = wsRef.current;
+    if (!trimmedMessage || !socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+
+    try {
+      socket.send(JSON.stringify({
+        type: "Chat",
+        // WsMessage::Chat requires the field, but the backend uses its authenticated username.
+        payload: { user: "", message: trimmedMessage },
+      }));
+      setChatNotice(null);
+      return true;
+    } catch (error) {
+      console.error("[SpectatorWebSocket] Failed to send chat message:", error);
+      setChatNotice({
+        kind: "rejected",
+        message: "Your message could not be sent. Please try again.",
+      });
+      return false;
+    }
+  }, []);
 
   const disconnect = useCallback(() => {
     isManualDisconnectRef.current = true;
+    connectionRequestIdRef.current++;
     clearReconnectTimeout();
     reconnectAttemptsRef.current = 0;
     usingMockDataRef.current = false;
+    setCanSendChat(false);
 
     if (wsRef.current) {
       wsRef.current.close(1000, "Manual disconnect");
@@ -327,14 +449,16 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
 
     clearReconnectTimeout();
     reconnectAttemptsRef.current = 0;
-    isManualDisconnectRef.current = false;
+    isManualDisconnectRef.current = true;
     usingMockDataRef.current = false;
+    setCanSendChat(false);
 
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
 
+    isManualDisconnectRef.current = false;
     setGameState(null);
     createWebSocket(true);
   }, [clearReconnectTimeout, createWebSocket, gameId]);
@@ -350,6 +474,7 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
 
     const handleOffline = () => {
       isOnlineRef.current = false;
+      setCanSendChat(false);
       clearReconnectTimeout();
     };
 
@@ -363,6 +488,10 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
   }, [clearReconnectTimeout, createWebSocket, gameId, status]);
 
   useEffect(() => {
+    setChatMessages([]);
+    setChatNotice(null);
+    setCanSendChat(false);
+
     if (!gameId) {
       clearReconnectTimeout();
       setStatus("idle");
@@ -370,14 +499,20 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
       return;
     }
 
-    const ws = createWebSocket(false);
+    isManualDisconnectRef.current = false;
+    let active = true;
+    void createWebSocket(false).then((ws) => {
+      if (!active) ws?.close();
+    });
 
     return () => {
+      active = false;
       isManualDisconnectRef.current = true;
       clearReconnectTimeout();
       usingMockDataRef.current = false;
-      if (ws) {
-        ws.close();
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
       }
     };
   }, [clearReconnectTimeout, createWebSocket, gameId]);
@@ -394,6 +529,10 @@ export function useSpectatorSocket(gameId: string | null): UseSpectatorSocketRet
   return {
     status,
     gameState,
+    chatMessages,
+    chatNotice,
+    canSendChat,
+    sendChatMessage,
     disconnect,
     reconnect,
   };

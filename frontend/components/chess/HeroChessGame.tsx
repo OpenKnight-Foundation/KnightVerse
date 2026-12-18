@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import dynamic from "next/dynamic";
 import { Chess } from "chess.js";
 import { FaUser } from "react-icons/fa";
@@ -16,6 +16,7 @@ import { useMatchmakingContext } from "@/context/matchmakingContext";
 import { getChessVariantById } from "@/lib/chessVariants";
 import { GameResultOverlay } from "@/components/GameResultOverlay";
 import type { GameResult } from "@/components/GameResultOverlay";
+import type { SeriesLength } from "@/lib/series";
 import { CapturedPieces } from "@/components/chess/CapturedPieces";
 import { EvaluationBar } from "@/components/chess/EvaluationBar";
 import MoveTree from "@/components/chess/MoveTree";
@@ -59,13 +60,14 @@ export default function HeroChessGame({
   onlinePlayerCount,
   heroBranding,
 }: HeroChessGameProps) {
-  const [game] = useState(new Chess());
+  const gameRef = useRef(new Chess());
   const [position, setPosition] = useState("start");
   const [viewIndex, setViewIndex] = useState<number | null>(null);
   const [gameMode, setGameMode] = useState<"online" | "bot" | null>(null);
   const router = useRouter();
   const [isPersonalityModalOpen, setIsPersonalityModalOpen] = useState(false);
   const [isMatchmakingModalOpen, setIsMatchmakingModalOpen] = useState(false);
+  const seriesLengthRef = useRef<SeriesLength>(1);
   const [botAnalysis, setBotAnalysis] = useState<AnalysisResult | null>(null);
 
   const [heroGameResult, setHeroGameResult] = useState<GameResult | null>(null);
@@ -101,6 +103,8 @@ export default function HeroChessGame({
     defaultTimeLimit: 250,
   });
 
+  const game = gameRef.current;
+
   const currentDisplayPosition = React.useMemo(() => {
     if (viewIndex === null) return position;
     const tempGame = new Chess();
@@ -132,7 +136,7 @@ export default function HeroChessGame({
 
   useEffect(() => {
     if (matchmakingStatus === "match_found" && gameId) {
-      router.push(`/play/${gameId}`);
+      router.push(`/play/${gameId}?series=${seriesLengthRef.current}`);
     }
   }, [matchmakingStatus, gameId, router]);
 
@@ -340,8 +344,9 @@ export default function HeroChessGame({
     }
   };
 
-  const handleMatchmakingConfirm = (type: "Rated" | "Casual") => {
+  const handleMatchmakingConfirm = (type: "Rated" | "Casual", length: SeriesLength) => {
     setIsMatchmakingModalOpen(false);
+    seriesLengthRef.current = length;
     joinMatchmaking(type, chessVariant);
   };
 

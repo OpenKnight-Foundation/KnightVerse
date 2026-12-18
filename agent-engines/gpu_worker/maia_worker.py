@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 import asyncio
 import logging
-import os
+from gpu_worker.provenance import weights_hash
 import time
 import uuid
 from collections.abc import Callable
@@ -411,6 +412,14 @@ class MaiaWorker:
                     time_ms=int((time.monotonic() - started_at) * 1000),
                     gpu_utilization=_gpu_utilization_for_device(
                         gpu_stats, self.config.gpu.device_id
+                    ),
+                    provenance=EngineProvenance(
+                        engine_name="maia",
+                        engine_version=None,
+                        weights_hash=weights_hash(self.config.engine_path),
+                        effective_depth=0,
+                        nodes_searched=0,
+                        time_ms=int((time.monotonic() - started_at) * 1000),
                     ),
                 )
                 self._analyses_completed += 1

@@ -149,6 +149,13 @@ The backend compiles successfully with the release build. The authentication end
 2. Update the endpoint handlers to call the actual UserService methods
 3. Rebuild with `cargo build --release --bin server`
 
+## Backup and Restore
+
+Production PostgreSQL backups are scheduled with `scripts/backup_postgres.sh`
+and verified monthly by `.github/workflows/postgres-backup-restore.yml`. See
+`docs/BACKUP_RESTORE.md` for the cron setup, required secrets, and the
+step-by-step restore runbook.
+
 ## Troubleshooting
 
 **Error: "DATABASE_URL must be set in .env"**

@@ -18,7 +18,7 @@ use crate::lc0::{lc0_analyze, lc0_health};
 use crate::leaderboard::get_leaderboard;
 use crate::players::{
     add_player, delete_player, export_player_data, find_player_by_id, get_preferences,
-    put_preferences, update_player,
+    put_preferences, search_players, update_player,
 };
 use crate::password_reset::{forgot_password, reset_password};
 use crate::rate_limiter::RedisRateLimiter;
@@ -370,6 +370,7 @@ pub async fn main() -> std::io::Result<()> {
                         Some(redis_pool.clone()),
                     ))
                     .service(export_player_data)
+                        .service(search_players)
                     .service(get_preferences)
                     .service(put_preferences)
                     .service(crate::wallet_link::wallet_challenge)

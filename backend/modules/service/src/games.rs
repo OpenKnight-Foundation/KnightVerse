@@ -204,10 +204,28 @@ impl GameService {
             _ => chess::pgn::GameResult::Ongoing,
         };
 
+        // BE-207: resolve player UUIDs to display usernames for the standard
+        // White/Black PGN tags; fall back to UUID string if lookup fails.
+        let white_name = db_entity::player::Entity::find_by_id(model.white_player)
+            .one(pool.replica())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.username)
+            .unwrap_or_else(|| model.white_player.to_string());
+        let black_name = db_entity::player::Entity::find_by_id(model.black_player)
+            .one(pool.replica())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.username)
+            .unwrap_or_else(|| model.black_player.to_string());
         let headers = chess::pgn::ExportHeaders {
+            event: "KnightVerse Game".to_string(),
+            site: "knightverse.app".to_string(),
             date: model.started_at.format("%Y.%m.%d").to_string(),
-            white: model.white_player.to_string(),
-            black: model.black_player.to_string(),
+            white: white_name,
+            black: black_name,
             result,
             ..Default::default()
         };

@@ -1,48 +1,36 @@
 from __future__ import annotations
 
-import logging
-import os
 from enum import Enum
 
 from gpu_worker.maia_config import MaiaConfig
+from gpu_worker.settings import Settings, load_settings
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-logger = logging.getLogger(__name__)
-
-# Default engine paths per backend, overridable via environment variables.
+# Default engine paths per backend, used when neither Settings nor an explicit
+# engine_path supplies an override.
 _DEFAULT_ENGINE_PATHS: dict[str, str] = {
     "lc0": "/usr/local/bin/lc0",
     "stockfish": "/usr/local/bin/stockfish",
 }
 
 
-def _resolve_engine_path(backend: str) -> str:
-    """Return the engine path for *backend*, preferring environment overrides.
+def resolve_engine_path(backend: str, settings: Settings) -> str:
+    """Return the engine path for *backend* using validated settings only."""
 
-    Resolution order:
-    1. ``ENGINE_PATH`` – generic override for any backend.
-    2. ``LC0_PATH`` / ``STOCKFISH_PATH`` – backend-specific overrides.
-    3. Compiled-in default path for the backend.
+    backend = backend.strip().lower()
+    if settings.engine_path:
+        return settings.engine_path
+    if backend == "lc0":
+        return settings.lc0_path
+    if backend == "stockfish":
+        return settings.stockfish_path
+    if backend == "berserk":
+        return settings.berserk_path
+    return _DEFAULT_ENGINE_PATHS.get(backend, "/usr/local/bin/lc0")
 
-    If none of the environment variables are set and the default path does not
-    exist, a warning is logged so the operator has a clear signal instead of an
-    opaque crash later when the process is actually spawned.
-    """
-    env_key = f"{backend.upper()}_PATH"
-    path = (
-        os.environ.get("ENGINE_PATH")
-        or os.environ.get(env_key)
-        or _DEFAULT_ENGINE_PATHS.get(backend, "/usr/local/bin/lc0")
-    )
-    if not os.path.isfile(path):
-        logger.warning(
-            "Engine binary not found at '%s' for backend '%s'. "
-            "Set the ENGINE_PATH or %s environment variable to override.",
-            path,
-            backend,
-            env_key,
-        )
-    return path
+
+def _default_engine_path() -> str:
+    return resolve_engine_path(EngineBackend.LC0.value, load_settings())
 
 
 class EngineBackend(str, Enum):
@@ -72,9 +60,7 @@ class WorkerConfig(BaseModel):
     """Configuration for a single GPU analysis worker."""
 
     engine_backend: EngineBackend = EngineBackend.LC0
-    engine_path: str = Field(
-        default_factory=lambda: _resolve_engine_path(EngineBackend.LC0.value)
-    )
+    engine_path: str = Field(default_factory=_default_engine_path)
     gpu: GPUConfig = Field(default_factory=GPUConfig)
     max_concurrent_analyses: int = Field(default=8, ge=1)
     default_depth: int = Field(default=20, ge=1)
@@ -107,14 +93,12 @@ class WorkerConfig(BaseModel):
 
     @model_validator(mode="after")
     def resolve_engine_path_for_backend(self) -> "WorkerConfig":
-        """Re-resolve engine_path against the selected backend when it was not
-        explicitly supplied (i.e. still holds the LC0 default while the backend
-        is Stockfish).  This ensures the env-var override is always consulted
-        with the correct backend key."""
-
-        lc0_default = _resolve_engine_path(EngineBackend.LC0.value)
+        settings = load_settings()
+        lc0_default = resolve_engine_path(EngineBackend.LC0.value, settings)
         if self.engine_path == lc0_default and self.engine_backend is not EngineBackend.LC0:
             object.__setattr__(
-                self, "engine_path", _resolve_engine_path(self.engine_backend.value)
+                self,
+                "engine_path",
+                resolve_engine_path(self.engine_backend.value, settings),
             )
         return self

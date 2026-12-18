@@ -1,19 +1,20 @@
 #![no_std]
 
+use common::{admin, pause, two_step};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env,
+};
+
+pub use common::two_step::{
+    PendingAdmin, DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS as ADMIN_TRANSFER_TIMELOCK_SECS,
 };
 
 // Storage keys
 #[contracttype]
 pub enum DataKey {
-    Paused,
-    Admin,
     Balance(Address),
     TotalSupply,
     MatchEscrow(u64),
-    /// SC-66: the pending admin-transfer proposal, if any.
-    PendingAdmin,
 }
 
 #[contracttype]
@@ -21,19 +22,6 @@ pub struct MatchEscrowData {
     pub player: Address,
     pub amount: i128,
 }
-
-/// SC-66: a proposed admin handoff, timelocked so a compromised or
-/// fat-fingered `transfer_admin` call can be noticed and cancelled before
-/// it takes effect.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingAdmin {
-    pub candidate: Address,
-    pub effective_at: u64,
-}
-
-/// Delay between proposing an admin transfer and it taking effect.
-pub const ADMIN_TRANSFER_TIMELOCK_SECS: u64 = 48 * 60 * 60;
 
 /// Structured error codes for the PausableContract.
 #[contracterror]
@@ -59,25 +47,84 @@ pub enum ContractError {
     NoPendingAdminTransfer = 9,
     /// SC-66: the timelock delay has not yet elapsed
     TimelockNotElapsed = 10,
+    /// A balance or total-supply update would overflow or underflow i128
+    ArithmeticOverflow = 11,
+    /// No match escrow exists with this ID
+    EscrowNotFound = 12,
+    /// Rescue amount exceeds the funds held in the source escrow
+    RescueExceedsEscrow = 13,
 }
 
 #[contract]
 pub struct PausableContract;
 
+// ============================================
+// CHECKED BALANCE / SUPPLY HELPERS
+// ============================================
+//
+// Every balance and supply mutation goes through these so overflow/underflow
+// surfaces as a typed `ArithmeticOverflow` error regardless of build profile,
+// instead of wrapping or panicking opaquely. Saturating arithmetic is
+// deliberately not used: it would hide accounting bugs.
+
+fn checked_add(env: &Env, a: i128, b: i128) -> i128 {
+    a.checked_add(b)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::ArithmeticOverflow))
+}
+
+fn checked_sub(env: &Env, a: i128, b: i128) -> i128 {
+    a.checked_sub(b)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::ArithmeticOverflow))
+}
+
+fn read_balance(env: &Env, who: &Address) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::Balance(who.clone()))
+        .unwrap_or(0)
+}
+
+fn write_balance(env: &Env, who: &Address, value: i128) {
+    env.storage()
+        .instance()
+        .set(&DataKey::Balance(who.clone()), &value);
+}
+
+fn read_supply(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TotalSupply)
+        .unwrap_or(0)
+}
+
+/// Credits `who` and grows total supply by `amount`. Both new values are
+/// computed before either is written, so a failure leaves state untouched.
+fn credit(env: &Env, who: &Address, amount: i128) {
+    let new_balance = checked_add(env, read_balance(env, who), amount);
+    let new_supply = checked_add(env, read_supply(env), amount);
+    write_balance(env, who, new_balance);
+    env.storage()
+        .instance()
+        .set(&DataKey::TotalSupply, &new_supply);
+}
+
+/// Debits `who` and shrinks total supply by `amount`. Callers must check the
+/// balance first so they can report `InsufficientBalance`.
+fn debit(env: &Env, who: &Address, amount: i128) {
+    let new_balance = checked_sub(env, read_balance(env, who), amount);
+    let new_supply = checked_sub(env, read_supply(env), amount);
+    write_balance(env, who, new_balance);
+    env.storage()
+        .instance()
+        .set(&DataKey::TotalSupply, &new_supply);
+}
+
 #[contractimpl]
 impl PausableContract {
     /// Initialize the contract with an admin address
     pub fn initialize(env: Env, admin: Address) {
-        // Ensure contract hasn't been initialized
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, ContractError::AlreadyInitialized);
-        }
-
-        // Set admin
-        env.storage().instance().set(&DataKey::Admin, &admin);
-
-        // Set initial paused state to false
-        env.storage().instance().set(&DataKey::Paused, &false);
+        common::admin::initialize(&env, &admin, ContractError::AlreadyInitialized);
+        pause::initialize(&env);
 
         // Initialize total supply
         env.storage().instance().set(&DataKey::TotalSupply, &0i128);
@@ -90,53 +137,28 @@ impl PausableContract {
     /// Pause the contract - blocks all state-changing operations
     /// Only callable by admin
     pub fn pause(env: Env, caller: Address) {
-        caller.require_auth();
-
-        // Check if caller is admin
-        Self::check_admin(&env, &caller);
-
-        // Check if already paused
-        let is_paused = Self::is_paused(&env);
-        if is_paused {
-            panic_with_error!(&env, ContractError::AlreadyPaused);
-        }
-
-        // Set paused state to true
-        env.storage().instance().set(&DataKey::Paused, &true);
-
-        // Emit event
-        env.events()
-            .publish((soroban_sdk::symbol_short!("paused"),), caller);
+        pause::pause(
+            &env,
+            &caller,
+            ContractError::NotAdmin,
+            ContractError::AlreadyPaused,
+        );
     }
 
     /// Unpause the contract - resumes normal operations
     /// Only callable by admin
     pub fn unpause(env: Env, caller: Address) {
-        caller.require_auth();
-
-        // Check if caller is admin
-        Self::check_admin(&env, &caller);
-
-        // Check if not paused
-        let is_paused = Self::is_paused(&env);
-        if !is_paused {
-            panic_with_error!(&env, ContractError::NotPaused);
-        }
-
-        // Set paused state to false
-        env.storage().instance().set(&DataKey::Paused, &false);
-
-        // Emit event
-        env.events()
-            .publish((soroban_sdk::symbol_short!("unpaused"),), caller);
+        pause::unpause(
+            &env,
+            &caller,
+            ContractError::NotAdmin,
+            ContractError::NotPaused,
+        );
     }
 
     /// Check if contract is currently paused
     pub fn is_paused(env: &Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
+        pause::is_paused(env)
     }
 
     // ============================================
@@ -148,29 +170,13 @@ impl PausableContract {
         from.require_auth();
 
         // CHECK PAUSED - This is the circuit breaker in action!
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, ContractError::ContractPaused);
 
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
 
-        // Get current balance
-        let balance_key = DataKey::Balance(from.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
-
-        // Update balance
-        let new_balance = current_balance + amount;
-        env.storage().instance().set(&balance_key, &new_balance);
-
-        // Update total supply
-        let total_supply: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalSupply)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalSupply, &(total_supply + amount));
+        credit(&env, &from, amount);
 
         // Emit event
         env.events().publish(
@@ -184,34 +190,17 @@ impl PausableContract {
         to.require_auth();
 
         // CHECK PAUSED - Circuit breaker!
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, ContractError::ContractPaused);
 
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
 
-        // Get current balance
-        let balance_key = DataKey::Balance(to.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
-
-        // Check sufficient balance
-        if current_balance < amount {
+        if read_balance(&env, &to) < amount {
             panic_with_error!(&env, ContractError::InsufficientBalance);
         }
 
-        // Update balance
-        let new_balance = current_balance - amount;
-        env.storage().instance().set(&balance_key, &new_balance);
-
-        // Update total supply
-        let total_supply: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalSupply)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalSupply, &(total_supply - amount));
+        debit(&env, &to, amount);
 
         // Emit event
         env.events()
@@ -220,47 +209,33 @@ impl PausableContract {
 
     /// Mint new tokens (guarded by pause check)
     pub fn mint(env: Env, caller: Address, to: Address, amount: i128) {
-        caller.require_auth();
-
         // Only admin can mint
-        Self::check_admin(&env, &caller);
+        admin::require_admin(&env, &caller, ContractError::NotAdmin);
 
         // CHECK PAUSED - Circuit breaker!
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, ContractError::ContractPaused);
 
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
 
-        // Get current balance
-        let balance_key = DataKey::Balance(to.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
-
-        // Update balance
-        let new_balance = current_balance + amount;
-        env.storage().instance().set(&balance_key, &new_balance);
-
-        // Update total supply
-        let total_supply: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalSupply)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalSupply, &(total_supply + amount));
+        credit(&env, &to, amount);
 
         // Emit event
         env.events()
             .publish((soroban_sdk::symbol_short!("mint"), to.clone()), amount);
     }
 
-    /// Deposit into match escrow (guarded by pause check)
+    /// Deposit into match escrow (guarded by pause check).
+    ///
+    /// Escrowed funds leave the player's balance and are excluded from
+    /// `total_supply` until they are released by `admin_refund_match` or
+    /// `emergency_rescue`, which add them back.
     pub fn deposit_match(env: Env, player: Address, match_id: u64, amount: i128) {
         player.require_auth();
 
         // CHECK PAUSED - Circuit breaker!
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, ContractError::ContractPaused);
 
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
@@ -272,28 +247,11 @@ impl PausableContract {
             panic_with_error!(&env, ContractError::EscrowAlreadyExists);
         }
 
-        // Get player's balance
-        let balance_key = DataKey::Balance(player.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
-
-        // Check sufficient balance
-        if current_balance < amount {
+        if read_balance(&env, &player) < amount {
             panic_with_error!(&env, ContractError::InsufficientBalance);
         }
 
-        // Deduct from player's balance
-        let new_balance = current_balance - amount;
-        env.storage().instance().set(&balance_key, &new_balance);
-
-        // Update total supply
-        let total_supply: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalSupply)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalSupply, &(total_supply - amount));
+        debit(&env, &player, amount);
 
         // Create match escrow
         let escrow_data = MatchEscrowData {
@@ -317,13 +275,19 @@ impl PausableContract {
     // ADMIN RESCUE FUNCTIONS (WORKS EVEN WHEN PAUSED)
     // ============================================
 
-    /// Emergency rescue function - Admin can rescue funds even when paused
-    /// This is crucial for recovering from critical bugs
-    pub fn emergency_rescue(env: Env, admin: Address, to: Address, amount: i128) {
-        admin.require_auth();
-
+    /// Emergency rescue — the admin releases funds stuck in a match escrow to
+    /// `to`, even while the contract is paused.
+    ///
+    /// The credit is always backed: `amount` is debited from the escrow
+    /// recorded for `match_id` (partial rescues are allowed; the escrow is
+    /// removed once empty) and can never exceed what that escrow holds. Total
+    /// supply grows by exactly `amount`, so the sum of balances keeps matching
+    /// `total_supply()`.
+    ///
+    /// Emits `("rescue", match_id) -> (source_player, to, amount, remaining)`.
+    pub fn emergency_rescue(env: Env, admin: Address, match_id: u64, to: Address, amount: i128) {
         // Check if caller is admin
-        Self::check_admin(&env, &admin);
+        common::admin::require_admin(&env, &admin, ContractError::NotAdmin);
 
         // NOTE: No pause check here! This works even when paused.
 
@@ -331,26 +295,40 @@ impl PausableContract {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
 
-        // Get current balance
-        let balance_key = DataKey::Balance(to.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
+        let escrow_key = DataKey::MatchEscrow(match_id);
+        let mut escrow: MatchEscrowData = env
+            .storage()
+            .instance()
+            .get(&escrow_key)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::EscrowNotFound));
 
-        // Update balance
-        let new_balance = current_balance + amount;
-        env.storage().instance().set(&balance_key, &new_balance);
+        if amount > escrow.amount {
+            panic_with_error!(&env, ContractError::RescueExceedsEscrow);
+        }
 
-        // Emit event
-        env.events()
-            .publish((soroban_sdk::symbol_short!("rescue"), to.clone()), amount);
+        let remaining = checked_sub(&env, escrow.amount, amount);
+        // Credit first: if it overflows, the escrow is left untouched.
+        credit(&env, &to, amount);
+
+        if remaining == 0 {
+            env.storage().instance().remove(&escrow_key);
+        } else {
+            escrow.amount = remaining;
+            env.storage().instance().set(&escrow_key, &escrow);
+        }
+
+        // Emit event recording both source and destination
+        env.events().publish(
+            (soroban_sdk::symbol_short!("rescue"), match_id),
+            (escrow.player, to, amount, remaining),
+        );
     }
 
     /// Admin refund match escrow - Manually unlock escrow and return funds
     /// Only callable by admin, works even when paused
     pub fn admin_refund_match(env: Env, admin: Address, match_id: u64) {
-        admin.require_auth();
-
         // Check if caller is admin
-        Self::check_admin(&env, &admin);
+        common::admin::require_admin(&env, &admin, ContractError::NotAdmin);
 
         // NOTE: No pause check here! This works even when paused.
 
@@ -365,24 +343,9 @@ impl PausableContract {
         let player = escrow_data.player;
         let amount = escrow_data.amount;
 
-        // Remove the escrow data
+        // Credit first so an overflow leaves the escrow in place.
+        credit(&env, &player, amount);
         env.storage().instance().remove(&escrow_key);
-
-        // Update player's balance
-        let balance_key = DataKey::Balance(player.clone());
-        let current_balance: i128 = env.storage().instance().get(&balance_key).unwrap_or(0);
-        let new_balance = current_balance + amount;
-        env.storage().instance().set(&balance_key, &new_balance);
-
-        // Update total supply
-        let total_supply: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalSupply)
-            .unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalSupply, &(total_supply + amount));
 
         // Emit event
         env.events().publish(
@@ -403,54 +366,21 @@ impl PausableContract {
     /// is already pending overwrites it with a new candidate and resets
     /// the timelock.
     pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
-        current_admin.require_auth();
-
-        // Check if caller is current admin
-        Self::check_admin(&env, &current_admin);
-
         // NOTE: No pause check - admin transfer should work even when paused
-
-        let effective_at = env.ledger().timestamp() + ADMIN_TRANSFER_TIMELOCK_SECS;
-        env.storage().instance().set(
-            &DataKey::PendingAdmin,
-            &PendingAdmin {
-                candidate: new_admin.clone(),
-                effective_at,
-            },
-        );
-
-        // Emit event
-        env.events().publish(
-            (soroban_sdk::symbol_short!("adminprop"),),
-            (new_admin, effective_at),
-        );
+        two_step::propose(&env, &current_admin, &new_admin, ContractError::NotAdmin);
     }
 
     /// Finalizes a pending admin transfer once the timelock has elapsed.
     /// Requires the candidate's own auth, so a bad/unreachable address
     /// can't be force-finalized by anyone else (SC-66).
     pub fn accept_admin_transfer(env: Env, candidate: Address) -> Result<(), ContractError> {
-        candidate.require_auth();
-
-        let pending: PendingAdmin = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingAdmin)
-            .ok_or(ContractError::NoPendingAdminTransfer)?;
-
-        if pending.candidate != candidate {
-            panic_with_error!(&env, ContractError::NotAdmin);
-        }
-        if env.ledger().timestamp() < pending.effective_at {
-            return Err(ContractError::TimelockNotElapsed);
-        }
-
-        env.storage().instance().set(&DataKey::Admin, &candidate);
-        env.storage().instance().remove(&DataKey::PendingAdmin);
-
-        env.events()
-            .publish((soroban_sdk::symbol_short!("adminxfer"),), candidate);
-        Ok(())
+        two_step::accept(
+            &env,
+            &candidate,
+            ContractError::NoPendingAdminTransfer,
+            ContractError::NotAdmin,
+            ContractError::TimelockNotElapsed,
+        )
     }
 
     /// The current admin cancels a pending admin transfer before it takes
@@ -458,22 +388,17 @@ impl PausableContract {
     /// wrong address, or the current admin key recovers control before a
     /// compromised-key handoff finalizes.
     pub fn cancel_admin_transfer(env: Env, current_admin: Address) -> Result<(), ContractError> {
-        current_admin.require_auth();
-        Self::check_admin(&env, &current_admin);
-
-        if !env.storage().instance().has(&DataKey::PendingAdmin) {
-            return Err(ContractError::NoPendingAdminTransfer);
-        }
-        env.storage().instance().remove(&DataKey::PendingAdmin);
-
-        env.events()
-            .publish((soroban_sdk::symbol_short!("admincncl"),), current_admin);
-        Ok(())
+        two_step::cancel(
+            &env,
+            &current_admin,
+            ContractError::NotAdmin,
+            ContractError::NoPendingAdminTransfer,
+        )
     }
 
     /// Returns the pending admin-transfer proposal, if any.
     pub fn get_pending_admin_transfer(env: Env) -> Option<PendingAdmin> {
-        env.storage().instance().get(&DataKey::PendingAdmin)
+        two_step::pending(&env)
     }
 
     // ============================================
@@ -496,10 +421,7 @@ impl PausableContract {
 
     /// Get admin address
     pub fn get_admin(env: Env) -> Address {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("Admin not set")
+        common::admin::get(&env).expect("Admin not set")
     }
 
     /// Get match escrow data
@@ -511,31 +433,6 @@ impl PausableContract {
     /// Get paused status
     pub fn paused(env: Env) -> bool {
         Self::is_paused(&env)
-    }
-
-    // ============================================
-    // HELPER FUNCTIONS (INTERNAL)
-    // ============================================
-
-    /// Check if contract is paused, panic with `ContractError::ContractPaused` if it is.
-    /// This is the core circuit breaker check.
-    fn check_not_paused(env: &Env) {
-        if Self::is_paused(env) {
-            panic_with_error!(env, ContractError::ContractPaused);
-        }
-    }
-
-    /// Check if caller is admin, panic with `ContractError::NotAdmin` if not.
-    fn check_admin(env: &Env, caller: &Address) {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("Admin not set");
-
-        if admin != *caller {
-            panic_with_error!(env, ContractError::NotAdmin);
-        }
     }
 }
 
@@ -668,11 +565,203 @@ mod test {
         let user = Address::generate(&env);
 
         client.initialize(&admin);
+        client.mint(&admin, &user, &5000);
+        client.deposit_match(&user, &7, &5000);
         client.pause(&admin);
 
         // Emergency rescue should work even when paused!
-        client.emergency_rescue(&admin, &user, &5000);
+        client.emergency_rescue(&admin, &7, &user, &5000);
         assert_eq!(client.balance_of(&user), 5000);
+        assert_eq!(client.total_supply(), 5000);
+        assert!(client.get_match_escrow(&7).is_none());
+    }
+
+    fn setup() -> (Env, PausableContractClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PausableContract);
+        let client = PausableContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn test_rescue_keeps_supply_equal_to_sum_of_balances() {
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+        let recipient = Address::generate(&env);
+
+        client.mint(&admin, &player, &1000);
+        client.deposit_match(&player, &1, &600);
+        client.pause(&admin);
+
+        // Partial rescue to a different address.
+        client.emergency_rescue(&admin, &1, &recipient, &250);
+        assert_eq!(client.balance_of(&recipient), 250);
+        assert_eq!(client.get_match_escrow(&1).unwrap().amount, 350);
+        assert_eq!(
+            client.total_supply(),
+            client.balance_of(&player) + client.balance_of(&recipient)
+        );
+
+        // Rescue the rest; escrow is removed once empty.
+        client.emergency_rescue(&admin, &1, &recipient, &350);
+        assert!(client.get_match_escrow(&1).is_none());
+        assert_eq!(client.balance_of(&recipient), 600);
+        assert_eq!(client.total_supply(), 1000);
+        assert_eq!(
+            client.total_supply(),
+            client.balance_of(&player) + client.balance_of(&recipient)
+        );
+    }
+
+    #[test]
+    fn test_rescue_emits_source_and_destination() {
+        use soroban_sdk::{testutils::Events, IntoVal};
+
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        client.mint(&admin, &player, &100);
+        client.deposit_match(&player, &9, &100);
+
+        client.emergency_rescue(&admin, &9, &recipient, &40);
+
+        let (_, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(
+            topics,
+            (soroban_sdk::symbol_short!("rescue"), 9u64).into_val(&env)
+        );
+        let decoded: (Address, Address, i128, i128) = data.into_val(&env);
+        assert_eq!(decoded, (player, recipient, 40, 60));
+    }
+
+    #[test]
+    fn test_rescue_cannot_exceed_escrow() {
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+        client.mint(&admin, &player, &100);
+        client.deposit_match(&player, &1, &100);
+
+        assert_eq!(
+            client.try_emergency_rescue(&admin, &1, &player, &101),
+            Err(Ok(ContractError::RescueExceedsEscrow.into()))
+        );
+        assert_eq!(client.get_match_escrow(&1).unwrap().amount, 100);
+        assert_eq!(client.total_supply(), 0);
+    }
+
+    #[test]
+    fn test_rescue_requires_existing_escrow() {
+        let (env, client, admin) = setup();
+        let user = Address::generate(&env);
+        assert_eq!(
+            client.try_emergency_rescue(&admin, &404, &user, &1),
+            Err(Ok(ContractError::EscrowNotFound.into()))
+        );
+        assert_eq!(client.balance_of(&user), 0);
+        assert_eq!(client.total_supply(), 0);
+    }
+
+    #[test]
+    fn test_rescue_rejects_non_admin_and_bad_amount() {
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+        client.mint(&admin, &player, &100);
+        client.deposit_match(&player, &1, &100);
+
+        assert_eq!(
+            client.try_emergency_rescue(&player, &1, &player, &100),
+            Err(Ok(ContractError::NotAdmin.into()))
+        );
+        assert_eq!(
+            client.try_emergency_rescue(&admin, &1, &player, &0),
+            Err(Ok(ContractError::InvalidAmount.into()))
+        );
+    }
+
+    // ── i128::MAX boundaries: checked arithmetic returns ArithmeticOverflow ──
+
+    #[test]
+    fn test_deposit_up_to_max_then_overflow() {
+        let (env, client, _admin) = setup();
+        let user = Address::generate(&env);
+
+        client.deposit(&user, &i128::MAX);
+        assert_eq!(client.balance_of(&user), i128::MAX);
+        assert_eq!(client.total_supply(), i128::MAX);
+
+        assert_eq!(
+            client.try_deposit(&user, &1),
+            Err(Ok(ContractError::ArithmeticOverflow.into()))
+        );
+        // State unchanged after the failed call.
+        assert_eq!(client.balance_of(&user), i128::MAX);
+        assert_eq!(client.total_supply(), i128::MAX);
+    }
+
+    #[test]
+    fn test_mint_supply_overflow_across_accounts() {
+        let (env, client, admin) = setup();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+
+        client.mint(&admin, &a, &i128::MAX);
+        // b's balance would fit, but total supply would not.
+        assert_eq!(
+            client.try_mint(&admin, &b, &1),
+            Err(Ok(ContractError::ArithmeticOverflow.into()))
+        );
+        assert_eq!(client.balance_of(&b), 0);
+        assert_eq!(client.total_supply(), i128::MAX);
+    }
+
+    #[test]
+    fn test_claim_full_max_balance() {
+        let (env, client, _admin) = setup();
+        let user = Address::generate(&env);
+        client.deposit(&user, &i128::MAX);
+        client.claim(&user, &i128::MAX);
+        assert_eq!(client.balance_of(&user), 0);
+        assert_eq!(client.total_supply(), 0);
+    }
+
+    #[test]
+    fn test_refund_overflow_keeps_escrow() {
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+
+        client.deposit(&player, &i128::MAX);
+        client.deposit_match(&player, &1, &1);
+        client.deposit(&player, &1); // balance back at i128::MAX
+
+        assert_eq!(
+            client.try_admin_refund_match(&admin, &1),
+            Err(Ok(ContractError::ArithmeticOverflow.into()))
+        );
+        assert_eq!(client.get_match_escrow(&1).unwrap().amount, 1);
+        assert_eq!(client.balance_of(&player), i128::MAX);
+    }
+
+    #[test]
+    fn test_rescue_overflow_keeps_escrow() {
+        let (env, client, admin) = setup();
+        let player = Address::generate(&env);
+        let whale = Address::generate(&env);
+
+        client.mint(&admin, &player, &10);
+        client.deposit_match(&player, &1, &10); // supply back to 0
+        client.mint(&admin, &whale, &i128::MAX); // supply at the limit
+        client.pause(&admin);
+
+        assert_eq!(
+            client.try_emergency_rescue(&admin, &1, &player, &1),
+            Err(Ok(ContractError::ArithmeticOverflow.into()))
+        );
+        assert_eq!(client.get_match_escrow(&1).unwrap().amount, 10);
+        assert_eq!(client.balance_of(&player), 0);
+        assert_eq!(client.total_supply(), i128::MAX);
     }
 
     #[test]
@@ -914,3 +1003,43 @@ mod test {
         client.admin_refund_match(&admin, &999);
     }
 }
+
+// SC-105: timelocked upgrade path. The admin proposes new code with
+// `propose_upgrade`; it can only be installed with `apply_upgrade` after
+// `upgrade_timelock::UPGRADE_DELAY_SECS` (48 hours). Storage, timelock and
+// events live in the shared `upgrade_timelock` crate.
+#[contractimpl]
+impl PausableContract {
+    /// Admin only. Records `wasm_hash` as the pending upgrade (restarting the
+    /// timelock if one was already pending) and returns the timestamp from
+    /// which it can be applied. Emits `("upg_prop", wasm_hash) -> eta`.
+    pub fn propose_upgrade(env: Env, wasm_hash: soroban_sdk::BytesN<32>) -> u64 {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::propose(&env, wasm_hash)
+    }
+
+    /// Admin only. Installs the pending code once the timelock has expired.
+    /// Emits `("upgraded", wasm_hash)`.
+    pub fn apply_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::apply(&env);
+    }
+
+    /// Admin only. Withdraws the pending upgrade. Emits `("upg_cncl", wasm_hash)`.
+    pub fn cancel_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::cancel(&env);
+    }
+
+    /// The pending upgrade and the time it becomes applicable, if any.
+    pub fn pending_upgrade(env: Env) -> Option<upgrade_timelock::PendingUpgrade> {
+        upgrade_timelock::pending(&env)
+    }
+}
+
+fn sc105_admin(env: &Env) -> Address {
+    admin::get(env).expect("admin not set")
+}
+
+#[cfg(test)]
+mod upgrade_test;

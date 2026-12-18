@@ -1,0 +1,146 @@
+{
+  "$defs": {
+    "MoveAnalysisPayload": {
+      "properties": {
+        "move": {
+          "title": "Move",
+          "type": "string"
+        },
+        "evaluation": {
+          "title": "Evaluation",
+          "type": "number"
+        },
+        "depth": {
+          "title": "Depth",
+          "type": "integer"
+        },
+        "is_best": {
+          "default": false,
+          "title": "Is Best",
+          "type": "boolean"
+        },
+        "explanation": {
+          "default": "",
+          "title": "Explanation",
+          "type": "string"
+        },
+        "alternatives": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Alternatives",
+          "type": "array"
+        }
+      },
+      "required": [
+        "move",
+        "evaluation",
+        "depth"
+      ],
+      "title": "MoveAnalysisPayload",
+      "type": "object"
+    },
+    "NLCompletePayload": {
+      "properties": {
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "intent": {
+          "title": "Intent",
+          "type": "string"
+        },
+        "response": {
+          "title": "Response",
+          "type": "string"
+        },
+        "best_move": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Best Move"
+        },
+        "evaluation": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluation"
+        },
+        "move_analyses": {
+          "items": {
+            "$ref": "#/$defs/MoveAnalysisPayload"
+          },
+          "title": "Move Analyses",
+          "type": "array"
+        },
+        "principal_variation": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Principal Variation",
+          "type": "array"
+        },
+        "confidence": {
+          "default": 1.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "intent",
+        "response"
+      ],
+      "title": "NLCompletePayload",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "type": {
+      "const": "nl_complete",
+      "default": "nl_complete",
+      "title": "Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/NLCompletePayload"
+    }
+  },
+  "required": [
+    "version",
+    "type",
+    "payload"
+  ],
+  "title": "NLCompleteMessage",
+  "type": "object"
+}

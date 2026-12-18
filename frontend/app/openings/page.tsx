@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { Chess } from "chess.js";
 import { useToast } from "@/components/ui/toast";
 import { OpeningExplorer } from "@/components/openings/OpeningExplorer";
+import { OpeningMoveStats } from "@/components/openings/OpeningMoveStats";
 import {
   ECO_BOOK,
   classifyOpening,
@@ -28,6 +29,7 @@ import {
   qualityFromDrillResult,
   sm2Review,
 } from "@/lib/spacedRepetition";
+import { useAuth } from "@/context/authContext";
 
 const ChessboardComponent = dynamic(
   () => import("@/components/chess/ChessboardComponent"),
@@ -51,6 +53,11 @@ function fenAfterMoves(moves: string[]): string {
 
 export default function OpeningsPage() {
   const { addToast } = useToast();
+  const { accessToken, refreshToken, logout } = useAuth();
+  const authDeps = React.useMemo(
+    () => ({ getToken: () => accessToken, refresh: refreshToken, logout }),
+    [accessToken, refreshToken, logout],
+  );
   const [mode, setMode] = useState<Mode>("explore");
   const [color, setColor] = useState<RepertoireColor>("white");
   const [rep, setRep] = useState<RepertoireState>({ white: [], black: [] });
@@ -148,6 +155,19 @@ export default function OpeningsPage() {
     [],
   );
 
+  // BE-178: clicking a move in the statistics table plays it on the board.
+  const handleStatMove = useCallback((san: string) => {
+    try {
+      const move = gameRef.current.move(san);
+      if (!move) return false;
+      setBoardMoves((m) => [...m, move.san]);
+      setBoardFen(gameRef.current.fen());
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleSaveLine = useCallback(() => {
     if (boardMoves.length === 0) {
       addToast({ severity: "warning", title: "No moves", detail: "Play moves on the board first." });
@@ -160,7 +180,7 @@ export default function OpeningsPage() {
       moves: boardMoves,
     });
     setRep((prev) => ({ ...prev, [color]: [...prev[color], line] }));
-    void syncRepertoireToProfile({ ...rep, [color]: [...rep[color], line] });
+    void syncRepertoireToProfile({ ...rep, [color]: [...rep[color], line] }, authDeps);
     setLineName("");
     resetBoard();
     addToast({ severity: "success", title: "Line saved", detail: `${line.name} added to ${color} repertoire.` });
@@ -420,6 +440,7 @@ export default function OpeningsPage() {
                 >
                   Reset board
                 </button>
+                <OpeningMoveStats fen={boardFen} onPlayMove={handleStatMove} />
               </div>
             )}
           </div>

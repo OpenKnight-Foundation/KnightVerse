@@ -21,6 +21,8 @@
 //! | `import_game`     | primary     | INSERT                          |
 //! | `complete_game`   | primary     | transaction (UPDATE × 2)        |
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chess::pgn::ValidatedGame;
 use chess::{RatingConfig, RatingService, TimeControlCategory};
@@ -114,7 +116,9 @@ impl GameService {
         result: db_entity::game::ResultSide,
         rating_config: Option<RatingConfig>,
     ) -> Result<(i32, i32), ApiError> {
-        Self::complete_game_on(pool.primary(), game_id, result, rating_config).await
+        let ratings = Self::complete_game_on(pool.primary(), game_id, result, rating_config).await?;
+        crate::anti_cheat::queue_completed_game(pool.clone(), game_id);
+        Ok(ratings)
     }
 
     // =========================================================================
@@ -200,10 +204,28 @@ impl GameService {
             _ => chess::pgn::GameResult::Ongoing,
         };
 
+        // BE-207: resolve player UUIDs to display usernames for the standard
+        // White/Black PGN tags; fall back to UUID string if lookup fails.
+        let white_name = db_entity::player::Entity::find_by_id(model.white_player)
+            .one(pool.replica())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.username)
+            .unwrap_or_else(|| model.white_player.to_string());
+        let black_name = db_entity::player::Entity::find_by_id(model.black_player)
+            .one(pool.replica())
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.username)
+            .unwrap_or_else(|| model.black_player.to_string());
         let headers = chess::pgn::ExportHeaders {
+            event: "KnightVerse Game".to_string(),
+            site: "knightverse.app".to_string(),
             date: model.started_at.format("%Y.%m.%d").to_string(),
-            white: model.white_player.to_string(),
-            black: model.black_player.to_string(),
+            white: white_name,
+            black: black_name,
             result,
             ..Default::default()
         };
@@ -227,7 +249,10 @@ impl GameService {
         let now = Utc::now();
         let game_id = Uuid::new_v4();
 
-        let now_fixed = now.with_timezone(&chrono::FixedOffset::east_opt(0).unwrap());
+        let now_fixed = now
+            .with_timezone(&chrono::FixedOffset::east_opt(0).ok_or_else(|| {
+                ApiError::BadRequest("Invalid UTC offset".to_string())
+            })?);
         let active_model = game::ActiveModel {
             id: Set(game_id),
             white_player: Set(creator_id),
@@ -310,11 +335,21 @@ impl GameService {
             return Err(ApiError::Forbidden("It is not your turn".to_string()));
         }
 
+        let start_fen = model.fen.clone();
+        // A mating/drawing move only updates the board: the stored result is
+        // written by `complete_game_on`, which also settles ratings, so a set
+        // result always means "settled" and ratings can't be applied twice.
+        let (new_fen, _terminal_result) =
+            chess::apply_uci_to_fen(&start_fen, &move_request.chess_move).map_err(|e| {
+                ApiError::BadRequest(format!("Illegal move: {e}"))
+            })?;
+
         let mut new_moves = moves;
         new_moves.push(move_request.chess_move.clone());
 
         let mut active: game::ActiveModel = model.into();
         active.pgn = Set(serde_json::json!(new_moves));
+        active.fen = Set(new_fen);
         active.updated_at = Set(Utc::now().into());
 
         let updated = active.update(db).await.map_err(ApiError::from)?;
@@ -340,25 +375,48 @@ impl GameService {
             ));
         }
 
-        if model.black_player != NIL_UUID {
-            return Err(ApiError::BadRequest(
-                "Game already has two players".to_string(),
-            ));
-        }
-
         if model.white_player == player_id {
             return Err(ApiError::BadRequest(
                 "Cannot join your own game as opponent".to_string(),
             ));
         }
 
-        let mut active: game::ActiveModel = model.into();
-        active.black_player = Set(player_id);
-        active.result = Set(Some(db_entity::game::ResultSide::Ongoing));
-        active.started_at = Set(Utc::now().into());
-        active.updated_at = Set(Utc::now().into());
+        let now = Utc::now();
+        let update_result = game::Entity::update_many()
+            .col_expr(
+                game::Column::BlackPlayer,
+                sea_orm::sea_query::Expr::value(player_id),
+            )
+            .col_expr(
+                game::Column::Result,
+                sea_orm::sea_query::Expr::value(Some(db_entity::game::ResultSide::Ongoing)),
+            )
+            .col_expr(
+                game::Column::StartedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .col_expr(
+                game::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(game::Column::Id.eq(game_id))
+            .filter(game::Column::BlackPlayer.eq(NIL_UUID))
+            .exec(db)
+            .await
+            .map_err(ApiError::from)?;
 
-        let updated = active.update(db).await.map_err(ApiError::from)?;
+        if update_result.rows_affected == 0 {
+            return Err(ApiError::BadRequest(
+                "Game already has two players".to_string(),
+            ));
+        }
+
+        let updated = game::Entity::find_by_id(game_id)
+            .one(db)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::NotFound("Game not found".to_string()))?;
+
         Ok(Self::model_to_dto(updated))
     }
 
@@ -412,7 +470,10 @@ impl GameService {
             chess::PgnGameResult::Ongoing => None,
         };
 
-        let now_fixed = now.with_timezone(&chrono::FixedOffset::east_opt(0).unwrap());
+        let now_fixed = now
+            .with_timezone(&chrono::FixedOffset::east_opt(0).ok_or_else(|| {
+                ApiError::BadRequest("Invalid UTC offset".to_string())
+            })?);
         let active_model = game::ActiveModel {
             id: Set(game_id),
             white_player: Set(Uuid::nil()),
@@ -459,7 +520,10 @@ impl GameService {
             ),
         };
 
-        if game_model.result.is_some() {
+        // Joining sets the result to Ongoing, which is still an open game.
+        if game_model.result.is_some()
+            && game_model.result.as_ref() != Some(&db_entity::game::ResultSide::Ongoing)
+        {
             let _ = txn.rollback().await;
             return Err(ApiError::BadRequest(
                 "Game is already completed".to_string(),
@@ -532,7 +596,12 @@ impl GameService {
             game_model.black_player
         };
 
-        chess::RatingService::get_player_rating(db, player_id).await
+        let player = db_entity::player::Entity::find_by_id(player_id)
+            .one(db)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::NotFound("Player not found".to_string()))?;
+        Ok(player.elo_rating)
     }
 
     pub(crate) async fn list_games_on(
@@ -626,7 +695,7 @@ impl GameService {
         if conditions.is_empty() {
             None
         } else {
-            Some(conditions.into_iter().reduce(|acc, c| acc.add(c)).unwrap())
+            conditions.into_iter().reduce(|acc, c| acc.add(c))
         }
     }
 
@@ -719,6 +788,7 @@ impl GameService {
 // =============================================================================
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use chrono::FixedOffset;

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
@@ -12,7 +13,17 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, Any, List, Optional
 
 from gpu_worker.anomaly import BotFarmAnomalyDetector
-from gpu_worker.config import EngineBackend, WorkerConfig
+from gpu_worker.config import WorkerConfig, resolve_engine_path
+from gpu_worker.protocol_messages import (
+    analysis_complete_message,
+    error_message,
+    nl_complete_message,
+    nl_error_message,
+    thinking_message,
+    version_of,
+)
+from gpu_worker.protocol_models import PROTOCOL_VERSION
+from gpu_worker.settings import Settings, SettingsError, load_settings
 from gpu_worker.pool import WorkerPool
 from gpu_worker.decentralized_orchestrator import DecentralizedOrchestrator
 from gpu_worker.models import AnalysisRequest, AnalysisResult, NodeInfo
@@ -27,12 +38,13 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from gpu_worker.rate_limiter import RateLimiter
 
-# Configure logging with a professional format
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+from gpu_worker.logging_context import configure_logging, set_connection_id, set_request_id, clear_context_vars
+
+# Configure logging according to the LOG_FORMAT environment variable.
+configure_logging(os.environ.get("LOG_FORMAT", "text"))
+
 logger = logging.getLogger("KnightVerse.AgentEngine")
 
 class EngineType(Enum):
@@ -63,9 +75,16 @@ class AgentEngineOrchestrator:
     Features auto-scaling, load balancing, and resource optimization.
     """
     
-    def __init__(self, node_id: Optional[str] = None):
+    def __init__(
+        self, node_id: Optional[str] = None, settings: Optional[Settings] = None
+    ):
+        self.settings = settings or load_settings()
         self.config = WorkerConfig(
-            engine_backend=os.environ.get("ENGINE_BACKEND", EngineBackend.LC0.value)
+            engine_backend=self.settings.engine_backend,
+            engine_path=resolve_engine_path(
+                self.settings.engine_backend, self.settings
+            ),
+            max_concurrent_analyses=self.settings.max_concurrent_analyses,
         )
         self.bot_farm_detector = BotFarmAnomalyDetector()
         self.pool = WorkerPool([self.config], [], anomaly_detector=self.bot_farm_detector)
@@ -98,43 +117,37 @@ class AgentEngineOrchestrator:
             async for message in websocket:
                 try:
                     request_data = json.loads(message)
+                    if version_of(request_data) != PROTOCOL_VERSION:
+                        await websocket.send(json.dumps(error_message(
+                            f"Unsupported protocol version: {request_data.get('version')}"
+                        )))
+                        continue
                     request_type = request_data.get("type", "analysis")
                     
                     if request_type == "nl_request":
-                        # Handle natural language request with real-time updates
                         nl_request = NLAnalysisRequest(**request_data["payload"])
                         request_id = nl_request.request_id
                         
-                        # Push initial thinking state
-                        await websocket.send(json.dumps({
-                            "type": "nl_thinking",
-                            "payload": {
-                                "request_id": request_id,
-                                "status": "processing",
-                                "message": "Analyzing your request..."
-                            }
-                        }))
+                        await websocket.send(json.dumps(thinking_message(
+                            request_id, "processing", "Analyzing your request..."
+                        )))
                         
-                        # Process the NL request asynchronously
                         asyncio.create_task(self._process_nl_request(websocket, nl_request))
                         
                     elif request_type == "analysis":
-                        # Standard analysis request — honours opponent_elo if present
-                        # so the engine difficulty is scaled dynamically.
                         payload = request_data["payload"]
                         request = EloAnalysisRequest(**payload)
                         result = await self.decentralized.submit_task(request)
-                        await websocket.send(json.dumps({
-                            "type": "analysis_complete",
-                            "payload": result.model_dump()
-                        }))
+                        await websocket.send(json.dumps(
+                            analysis_complete_message(result.model_dump())
+                        ))
                     else:
-                        await websocket.send(json.dumps({
-                            "error": f"Unknown request type: {request_type}"
-                        }))
+                        await websocket.send(json.dumps(error_message(
+                            f"Unknown request type: {request_type}"
+                        )))
                         
                 except (json.JSONDecodeError, TypeError, ValueError) as e:
-                    await websocket.send(json.dumps({"error": str(e)}))
+                    await websocket.send(json.dumps(error_message(str(e))))
                     
         except websockets.exceptions.ConnectionClosed:
             logger.info(f"WebSocket connection closed: {connection_id}")
@@ -148,17 +161,10 @@ class AgentEngineOrchestrator:
         request_id = request.request_id
         
         try:
-            # Push intermediate status update
-            await websocket.send(json.dumps({
-                "type": "nl_thinking",
-                "payload": {
-                    "request_id": request_id,
-                    "status": "analyzing",
-                    "message": "Running chess engine analysis..."
-                }
-            }))
+            await websocket.send(json.dumps(thinking_message(
+                request_id, "analyzing", "Running chess engine analysis..."
+            )))
             
-            # Process the request using the NL agent
             response = await self.nl_agent.process_request(
                 user_input=request.user_input,
                 fen=request.fen,
@@ -167,30 +173,19 @@ class AgentEngineOrchestrator:
                 context=request.context
             )
             
-            # Push final completion status
-            await websocket.send(json.dumps({
-                "type": "nl_complete",
-                "payload": response.to_dict()
-            }))
+            await websocket.send(json.dumps(nl_complete_message(response.to_dict())))
             
             logger.info(f"Completed NL request {request_id}: intent={response.intent.value}")
             
         except Exception as e:
             logger.error(f"Error processing NL request {request_id}: {e}", exc_info=True)
-            # Push error status
-            await websocket.send(json.dumps({
-                "type": "nl_error",
-                "payload": {
-                    "request_id": request_id,
-                    "error": str(e)
-                }
-            }))
+            await websocket.send(json.dumps(nl_error_message(request_id, str(e))))
 
     async def start(self):
         """Start the orchestrator services."""
         await self.decentralized.start()
-        host = os.environ.get("AGENT_WS_HOST", "0.0.0.0")
-        port = int(os.environ.get("AGENT_WS_PORT", "8765"))
+        host = self.settings.agent_ws_host
+        port = self.settings.agent_ws_port
         self._ws_server = await websockets.serve(self.websocket_handler, host, port)
         logger.info(f"WebSocket server started on ws://{host}:{port}")
 
@@ -413,9 +408,16 @@ async def run_demonstration():
     
     await orchestrator.shutdown()
 
+def run() -> None:
+    try:
+        if len(sys.argv) > 1 and sys.argv[1] == "--demo":
+            asyncio.run(run_demonstration())
+        else:
+            asyncio.run(main())
+    except SettingsError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
 if __name__ == "__main__":
-    import sys
-    if len(sys.argv) > 1 and sys.argv[1] == "--demo":
-        asyncio.run(run_demonstration())
-    else:
-        asyncio.run(main())
+    run()

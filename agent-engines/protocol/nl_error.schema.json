@@ -1,0 +1,53 @@
+{
+  "$defs": {
+    "NLErrorPayload": {
+      "properties": {
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "error": {
+          "title": "Error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "title": "NLErrorPayload",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "type": {
+      "const": "nl_error",
+      "default": "nl_error",
+      "title": "Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/NLErrorPayload"
+    }
+  },
+  "required": [
+    "version",
+    "type",
+    "payload"
+  ],
+  "title": "NLErrorMessage",
+  "type": "object"
+}

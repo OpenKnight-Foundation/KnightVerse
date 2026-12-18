@@ -3,14 +3,20 @@ import { render as rtlRender, screen, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderHook, act } from "@testing-library/react";
 import React from "react";
-
-import { GamePreferencesProvider } from "@/context/GamePreferencesContext";
-
-// Board components read useGamePreferences(), which requires its provider.
-const render = (ui: React.ReactElement, options?: Parameters<typeof rtlRender>[1]) =>
-  rtlRender(ui, { wrapper: GamePreferencesProvider, ...options });
 import { useBoardAnnouncer } from "@/hook/useBoardAnnouncer";
 import { KeyboardMoveInput } from "@/components/chess/KeyboardMoveInput";
+import { GamePreferencesProvider } from "@/context/GamePreferencesContext";
+import { AuthProvider } from "@/context/authContext";
+
+// GamePreferencesProvider now calls useAuth() internally, so it must sit
+// inside AuthProvider.
+const Wrapper = ({ children }: { children: React.ReactNode }) => (
+  <AuthProvider>
+    <GamePreferencesProvider>{children}</GamePreferencesProvider>
+  </AuthProvider>
+);
+const render = (ui: React.ReactElement, options?: Parameters<typeof rtlRender>[1]) =>
+  rtlRender(ui, { wrapper: Wrapper, ...options });
 
 // ─── useBoardAnnouncer tests ───────────────────────────────────────────────
 
@@ -23,9 +29,10 @@ describe("useBoardAnnouncer", () => {
     vi.useRealTimers();
   });
 
-  it("starts with an empty announcement", () => {
+  it("starts with empty move and time announcements", () => {
     const { result } = renderHook(() => useBoardAnnouncer());
     expect(result.current.announcement).toBe("");
+    expect(result.current.timeAnnouncement).toBe("");
   });
 
   it("announces a move with correct description", () => {
@@ -127,9 +134,10 @@ describe("useBoardAnnouncer", () => {
       vi.advanceTimersByTime(100);
     });
 
-    expect(result.current.announcement).toBe(
+    expect(result.current.timeAnnouncement).toBe(
       "Time alert: 30 seconds remaining",
     );
+    expect(result.current.announcement).toBe("");
   });
 });
 

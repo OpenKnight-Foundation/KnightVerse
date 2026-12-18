@@ -1,0 +1,20 @@
+{
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "error": {
+      "title": "Error",
+      "type": "string"
+    }
+  },
+  "required": [
+    "version",
+    "error"
+  ],
+  "title": "ErrorMessage",
+  "type": "object"
+}

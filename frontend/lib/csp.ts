@@ -51,7 +51,7 @@ function wsOriginOf(httpOrigin: string): string {
 export function buildConnectSrc(env: CspEnv): string[] {
   const sources = new Set<string>(["'self'"]);
 
-  for (const value of [env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000", env.NEXT_PUBLIC_BACKEND_URL]) {
+  for (const value of [env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080", env.NEXT_PUBLIC_BACKEND_URL]) {
     const origin = originOf(value);
     if (origin) {
       sources.add(origin);
@@ -67,6 +67,8 @@ export function buildConnectSrc(env: CspEnv): string[] {
   }
 
   sources.add(originOf(env.NEXT_PUBLIC_IPFS_GATEWAY) ?? "https://gateway.pinata.cloud");
+  // Public opening explorer used as a fallback for move statistics (BE-178).
+  sources.add("https://explorer.lichess.ovh");
   for (const host of STATIC_CONNECT_HOSTS) sources.add(host);
 
   // Sentry DSNs look like https://<key>@o123.ingest.sentry.io/<project>.

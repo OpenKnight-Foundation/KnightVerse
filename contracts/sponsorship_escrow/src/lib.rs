@@ -1,9 +1,13 @@
 #![no_std]
 
-use common::{admin, pause, ttl};
+use common::{admin, pause, ttl, two_step};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
     Address, Env, Symbol, Vec,
+};
+
+pub use common::two_step::{
+    PendingAdmin, DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS as ADMIN_TRANSFER_TIMELOCK_SECS,
 };
 
 /// Structured error codes for SponsorshipEscrowContract.
@@ -53,6 +57,12 @@ pub enum EscrowError {
     MilestoneNotFound = 20,
     /// Recipient address is invalid
     InvalidRecipient = 21,
+    /// No pending admin transfer exists
+    NoPendingAdminTransfer = 22,
+    /// Timelock has not elapsed for pending admin transfer
+    TimelockNotElapsed = 23,
+    /// Caller is not the pending admin candidate
+    InvalidAdminCandidate = 24,
 }
 
 /// Lifecycle statuses of a tournament escrow.
@@ -171,11 +181,35 @@ impl SponsorshipEscrowContract {
         );
     }
 
-    /// Transfer contract admin role.
-    pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
-        admin::require_admin(&env, &current_admin, EscrowError::Unauthorized);
-        admin::set(&env, &new_admin);
-        common::events::admin_transfer_accepted(&env, &new_admin);
+    /// Propose a new admin. The candidate must accept after the timelock.
+    pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
+        two_step::propose(&env, &current_admin, &new_admin, EscrowError::Unauthorized);
+    }
+
+    /// Accept a pending admin transfer. Callable even while paused.
+    pub fn accept_admin_transfer(env: Env, new_admin: Address) {
+        let _ = two_step::accept(
+            &env,
+            &new_admin,
+            EscrowError::NoPendingAdminTransfer,
+            EscrowError::InvalidAdminCandidate,
+            EscrowError::TimelockNotElapsed,
+        );
+    }
+
+    /// Cancel a pending admin transfer.
+    pub fn cancel_admin_transfer(env: Env, current_admin: Address) {
+        let _ = two_step::cancel(
+            &env,
+            &current_admin,
+            EscrowError::Unauthorized,
+            EscrowError::NoPendingAdminTransfer,
+        );
+    }
+
+    /// Return the pending admin transfer, if any.
+    pub fn get_pending_admin_transfer(env: Env) -> Option<PendingAdmin> {
+        two_step::pending(&env)
     }
 
     /// Update tournament oracle address before tournament completion.

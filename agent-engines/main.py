@@ -27,6 +27,7 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from gpu_worker.rate_limiter import RateLimiter
 
 from gpu_worker.logging_context import configure_logging, set_connection_id, set_request_id, clear_context_vars
 

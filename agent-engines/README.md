@@ -140,6 +140,45 @@ Key options:
 - `hash_size_mb`: cache/hash allocation
 - `network_weights_path`: lc0 weights file path
 
+Runtime configuration is centralized in `gpu_worker/settings.py`. All environment variables are read, validated, and described there; see `.env.example` for the complete list. Startup fails immediately with a named variable when a value is invalid:
+
+```bash
+AGENT_WS_PORT=not-a-port python3 main.py
+# Configuration error: Invalid environment variable(s): AGENT_WS_PORT ...
+```
+
+`ENGINE_PATH` overrides engine-specific paths (`LC0_PATH`, `STOCKFISH_PATH`, `BERSERK_PATH`) when set. `MAX_CONCURRENT_ANALYSES`, `REDIS_URL`, `REDIS_POOL_SIZE`, and `KNIGHTVERSE_ANOMALY_WEBHOOK_*` are also loaded through `Settings`.
+
+### WebSocket Protocol
+
+All WebSocket messages include an explicit `version` field. The current version is `1.0`.
+
+Inbound messages:
+
+- `analysis`
+- `nl_request`
+
+Outbound messages:
+
+- `nl_thinking`
+- `analysis_complete`
+- `nl_complete`
+- `error`
+- `nl_error`
+
+JSON Schemas live in `protocol/`. Regenerate them after changing `gpu_worker/protocol_models.py`:
+
+```bash
+python3 protocol/generate_schemas.py
+```
+
+Compatibility rules:
+
+- Clients send `version: "1.0"`; omitted versions are treated as `1.0` for legacy clients.
+- A message with any other version receives an `error` response and is not processed.
+- Versions `1.x` may add optional fields but must not remove or change existing fields.
+- Removing fields, changing field types, or changing message semantics requires major version `2.0`.
+
 ## Usage
 
 ### Start a worker pool

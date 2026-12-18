@@ -1,8 +1,9 @@
 // BE-158: cached global leaderboard endpoint.
-use actix_web::{get, web, HttpResponse};
+use actix_web::{get, web, HttpRequest, HttpResponse};
 use deadpool_redis::Pool;
 use redis::AsyncCommands;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use db::DbPool;
 
@@ -48,8 +49,16 @@ fn cache_key(category: &str, limit: u64, cursor: Option<&str>) -> String {
     ),
     tag = "Leaderboard"
 )]
+fn etag_for(body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("W/\"{}\"", &digest[..16])
+}
+
 #[get("")]
 pub async fn get_leaderboard(
+    req: HttpRequest,
     query: web::Query<LeaderboardQuery>,
     pool: web::Data<DbPool>,
     redis_pool: web::Data<Pool>,
@@ -63,8 +72,25 @@ pub async fn get_leaderboard(
 
     let cached: Option<String> = conn.get(&key).await.ok();
     if let Some(cached) = cached {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cached) {
-            return HttpResponse::Ok().json(value);
+        if serde_json::from_str::<serde_json::Value>(&cached).is_ok() {
+            let etag = etag_for(&cached);
+            if req
+                .headers()
+                .get("If-None-Match")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == etag)
+                .unwrap_or(false)
+            {
+                return HttpResponse::NotModified()
+                    .insert_header(("Cache-Control", "public, max-age=60"))
+                    .insert_header(("ETag", etag))
+                    .finish();
+            }
+            return HttpResponse::Ok()
+                .insert_header(("Cache-Control", "public, max-age=60"))
+                .insert_header(("ETag", etag))
+                .content_type("application/json")
+                .body(cached);
         }
     }
 
@@ -80,15 +106,34 @@ pub async fn get_leaderboard(
         Err(e) => return e.error_response(),
     };
 
-    if let Ok(json) = serde_json::to_string(&response) {
-        let _: redis::RedisResult<()> = redis::cmd("SET")
-            .arg(&key)
-            .arg(json)
-            .arg("EX")
-            .arg(CACHE_TTL_SECONDS)
-            .query_async(&mut conn)
-            .await;
+    match serde_json::to_string(&response) {
+        Ok(json) => {
+            let _: redis::RedisResult<()> = redis::cmd("SET")
+                .arg(&key)
+                .arg(&json)
+                .arg("EX")
+                .arg(CACHE_TTL_SECONDS)
+                .query_async(&mut conn)
+                .await;
+            let etag = etag_for(&json);
+            if req
+                .headers()
+                .get("If-None-Match")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == etag)
+                .unwrap_or(false)
+            {
+                return HttpResponse::NotModified()
+                    .insert_header(("Cache-Control", "public, max-age=60"))
+                    .insert_header(("ETag", etag))
+                    .finish();
+            }
+            HttpResponse::Ok()
+                .insert_header(("Cache-Control", "public, max-age=60"))
+                .insert_header(("ETag", etag))
+                .content_type("application/json")
+                .body(json)
+        }
+        Err(_) => HttpResponse::InternalServerError().finish(),
     }
-
-    HttpResponse::Ok().json(response)
 }

@@ -21,6 +21,7 @@ mod m20261120_000001_add_player_email_verified_at;
 mod m20261120_000002_create_archive_jobs;
 mod m20261120_000003_create_password_reset_tokens;
 mod m20261201_000001_add_player_glicko_ratings;
+mod m20261217_000001_create_auth_events;
 
 pub struct Migrator;
 
@@ -49,6 +50,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261120_000002_create_archive_jobs::Migration),
             Box::new(m20261120_000003_create_password_reset_tokens::Migration),
             Box::new(m20261201_000001_add_player_glicko_ratings::Migration),
+            Box::new(m20261217_000001_create_auth_events::Migration),
         ]
     }
 }

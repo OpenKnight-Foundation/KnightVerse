@@ -21,6 +21,7 @@ use crate::players::{
     put_preferences, search_players, update_player,
 };
 use crate::password_reset::{forgot_password, reset_password};
+use crate::auth_events::list_auth_events;
 use crate::rate_limiter::RedisRateLimiter;
 use crate::request_id::RequestIdMiddleware;
 use crate::ws::{ws_route, ConnectionStateTracker, LobbyState};
@@ -428,7 +429,16 @@ pub async fn main() -> std::io::Result<()> {
                     .service(logout)
                     .service(logout_all)
                     .service(forgot_password)
-                    .service(reset_password),
+                    .service(reset_password)
+                    .service(
+                        web::scope("/events")
+                            .wrap(JwtAuthMiddleware::new_with_redis(
+                                jwt_secret.clone(),
+                                jwt_expiration,
+                                Some(redis_pool.clone()),
+                            ))
+                            .route("", web::get().to(list_auth_events)),
+                    ),
             )
             // Tournament routes (with Idempotency protection)
             .service(

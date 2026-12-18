@@ -13,6 +13,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::metrics::increment_auth_events;
+use crate::auth_events::record_auth_event;
 use db::DbPool;
 use db_entity::player;
 use dto::auth::{
@@ -114,6 +115,7 @@ pub struct VerificationResponse {
 )]
 #[post("/verify-email")]
 pub async fn verify_email(
+    req: HttpRequest,
     pool: web::Data<DbPool>,
     redis_pool: web::Data<Pool>,
     payload: web::Json<VerifyEmailRequest>,
@@ -169,6 +171,7 @@ pub async fn verify_email(
 
     let _: redis::RedisResult<()> = conn.del(&key).await;
     increment_auth_events("verify_email", true);
+    record_auth_event(pool.get_ref(), Some(player_id), "email_verified", &req);
 
     HttpResponse::Ok().json(VerificationResponse {
         message: "Email verified successfully".to_string(),
@@ -399,6 +402,7 @@ fn is_reserved_username(username: &str) -> bool {
 
 #[post("/register")]
 pub async fn register(
+    req: HttpRequest,
     pool: web::Data<DbPool>,
     redis_pool: web::Data<Pool>,
     payload: web::Json<RegisterRequest>,
@@ -511,6 +515,8 @@ pub async fn register(
         });
     }
 
+    record_auth_event(pool.get_ref(), Some(player_id), "registered", &req);
+
     // BE-160: issue a single-use verification link. Delivery failing must not
     // roll back an otherwise valid registration; the user can resend later.
     if let Err(e) = issue_email_verification(redis_pool.get_ref(), player_id, &email).await {
@@ -599,6 +605,7 @@ fn login_fail_key(username: &str) -> String {
 
 #[post("/login")]
 pub async fn login(
+    req: HttpRequest,
     pool: web::Data<DbPool>,
     redis_pool: web::Data<Pool>,
     payload: web::Json<LoginRequest>,
@@ -621,6 +628,7 @@ pub async fn login(
     {
         Ok(Some(p)) => p,
         _ => {
+            record_auth_event(pool.get_ref(), None, "login_failed", &req);
             return HttpResponse::Unauthorized().json(ErrorResponse {
                 message: "Invalid username or password".to_string(),
                 code: "INVALID_CREDENTIALS".to_string(),
@@ -656,6 +664,7 @@ pub async fn login(
 
     let stored_hash = String::from_utf8_lossy(&player.password_hash);
     if password::verify_password(&payload.password, &stored_hash).is_err() {
+        record_auth_event(pool.get_ref(), Some(player.id), "login_failed", &req);
         // BE-203: increment failure counter; set expiry on first failure
         if let Ok(mut rconn) = redis_pool.get().await {
             let count: u64 = redis::cmd("INCR")
@@ -742,6 +751,7 @@ pub async fn login(
 
     // Track successful login
     increment_auth_events("login", true);
+    record_auth_event(pool.get_ref(), Some(player_id), "login_succeeded", &req);
 
     response
 }
@@ -981,6 +991,8 @@ pub async fn logout(
         });
     }
 
+    record_auth_event(pool.get_ref(), Some(claims.player_id), "logout", &req);
+
     let mut response = HttpResponse::Ok().json(LogoutResponse {
         message: "Logged out successfully".to_string(),
     });
@@ -1073,6 +1085,8 @@ pub async fn logout_all(
             code: "LOGOUT_ALL_ERROR".to_string(),
         });
     }
+
+    record_auth_event(pool.get_ref(), Some(claims.player_id), "logout_all", &req);
 
     let mut response = HttpResponse::Ok().json(LogoutResponse {
         message: "Logged out all devices successfully".to_string(),

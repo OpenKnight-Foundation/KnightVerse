@@ -14,7 +14,8 @@ fn is_common_password(pw: &str) -> bool {
 
 // BE-159: password reset flow. Both endpoints are mounted inside the auth
 // scope, which already applies the governor and Redis rate limiters.
-use actix_web::{post, web, HttpResponse};
+use actix_web::{post, web, HttpRequest, HttpResponse};
+use crate::auth_events::record_auth_event;
 use chrono::{Duration, Utc};
 use db::DbPool;
 use db_entity::{password_reset_token, player};
@@ -55,6 +56,7 @@ pub struct ResetResponse {
 )]
 #[post("/password/forgot")]
 pub async fn forgot_password(
+    req: HttpRequest,
     pool: web::Data<DbPool>,
     payload: web::Json<ForgotRequest>,
 ) -> HttpResponse {
@@ -71,6 +73,8 @@ pub async fn forgot_password(
         Ok(Some(account)) => account,
         _ => return ok,
     };
+
+    record_auth_event(pool.get_ref(), Some(account.id), "password_reset_requested", &req);
 
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let now = Utc::now();
@@ -107,6 +111,7 @@ pub async fn forgot_password(
 )]
 #[post("/password/reset")]
 pub async fn reset_password(
+    req: HttpRequest,
     pool: web::Data<DbPool>,
     payload: web::Json<ResetRequest>,
 ) -> HttpResponse {
@@ -172,12 +177,19 @@ pub async fn reset_password(
     }
 
     // Revoke every refresh-token family for this player.
-    let user_id = ((record.player_id.as_u128() & 0x7F_FF_FF_FF) as u64) as i32;
-    let _ = TokenService::revoke_player_tokens(pool.primary(), user_id).await;
+    let player_id = record.player_id;
+    let user_id = ((player_id.as_u128() & 0x7F_FF_FF_FF) as u64) as i32;
+    if let Err(error) = TokenService::revoke_player_tokens(pool.primary(), user_id).await {
+        tracing::error!("Failed to revoke sessions after password reset: {error}");
+    } else {
+        record_auth_event(pool.get_ref(), Some(player_id), "sessions_revoked", &req);
+    }
 
     let mut token_active: password_reset_token::ActiveModel = record.into();
     token_active.used_at = Set(Some(Utc::now()));
     let _ = token_active.update(pool.primary()).await;
+
+    record_auth_event(pool.get_ref(), Some(player_id), "password_reset_completed", &req);
 
     HttpResponse::Ok().json(ResetResponse {
         message: "Password has been reset".to_string(),

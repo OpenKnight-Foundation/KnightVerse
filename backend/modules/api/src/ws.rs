@@ -14,9 +14,11 @@ use std::env;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::redis_broadcast::{spawn_subscriber_task, RedisBroadcaster};
 use crate::moderation::{self, ChatDecision, ChatModerator};
 use crate::move_order::{MoveDecision, MoveOrderGuard};
 use crate::redis_broadcast::{spawn_subscriber_task, RedisBroadcaster, SpectatorSubscription};
+use crate::redis_broadcast::{spawn_subscriber_task, RedisBroadcaster};
 
 use chrono::{DateTime, Utc};
 use tokio::task::JoinHandle;
@@ -560,7 +562,9 @@ pub struct WsSession {
     pub username: String,
     pub session_id: String,
     pub is_spectator: bool,
+    pub redis_sub_task: Option<JoinHandle<()>>,
     pub redis_sub_task: Option<SpectatorSubscription>,
+    pub redis_sub_task: Option<JoinHandle<()>>,
     /// Out-of-order move resolution for this player (BE-135).
     pub move_order: MoveOrderGuard,
     /// BE-148/149: server-side persistence and clock authority.
@@ -615,6 +619,11 @@ impl Actor for WsSession {
     fn started(&mut self, ctx: &mut Self::Context) {
         self.hb(ctx);
 
+
+        let addr = ctx.address().recipient();
+        if self.is_spectator {
+            let recipient = ctx.address().recipient();
+            let handle = spawn_subscriber_task(self.redis.clone(), self.game_id.clone(), recipient);
         let addr: Recipient<WsMessage> = ctx.address().recipient();
         if self.is_spectator {
             let recipient: Recipient<WsMessage> = ctx.address().recipient();
@@ -1082,143 +1091,9 @@ impl Handler<SpectatorDisconnect> for WsSession {
 /// WebSocket route handler with auth and reconnection support.
 ///
 /// Spectator vs. player is selected via `?role=spectator` (default: player).
-/// Spectators still authenticate (so we know who's chatting / for
+///// Spectators still authenticate (so we know who's chatting / for
 /// abuse-mitigation and stats) but are never registered with `LobbyState`.
-pub async fn ws_route(
-    req: HttpRequest,
-    stream: web::Payload,
-    lobby: web::Data<Addr<LobbyState>>,
-    redis: web::Data<RedisBroadcaster>,
-    connection_tracker: web::Data<Addr<ConnectionStateTracker>>,
-    ticket_redis_pool: Option<web::Data<deadpool_redis::Pool>>,
-    db_pool: Option<web::Data<DbPool>>,
-) -> Result<HttpResponse, Error> {
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok());
-    let mut reconnect_token: Option<String> = None;
-    let mut ticket: Option<String> = None;
-    let mut is_spectator = false;
 
-    // Parse query string manually
-    let query_string = req.query_string();
-    if !query_string.is_empty() {
-        for param in query_string.split('&') {
-            if let Some((key, value)) = param.split_once('=') {
-                match key {
-                    "reconnect" => reconnect_token = Some(value.to_string()),
-                    "ticket" => ticket = Some(value.to_string()),
-                    "role" if value == "spectator" => is_spectator = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let claims = if let Some(ticket) = ticket.as_deref() {
-        let pool = ticket_redis_pool
-            .as_ref()
-            .ok_or_else(|| ErrorInternalServerError("WebSocket ticket storage unavailable"))?;
-        let mut conn = pool
-            .get()
-            .await
-            .map_err(|_| ErrorInternalServerError("WebSocket ticket storage unavailable"))?;
-
-        // GET+DEL must be one indivisible Redis operation: concurrent upgrade
-        // requests presenting the same ticket can result in only one success.
-        let ticket_key = format!("ws_ticket:{}", ticket);
-        let claims_json: Option<String> = ::redis::Script::new(
-            "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value",
-        )
-        .key(ticket_key)
-        .invoke_async(&mut conn)
-        .await
-        .map_err(|_| ErrorInternalServerError("Failed to consume WebSocket ticket"))?;
-
-        let claims_json =
-            claims_json.ok_or_else(|| ErrorUnauthorized("Invalid or expired WebSocket ticket"))?;
-        let claims: Claims = serde_json::from_str(&claims_json)
-            .map_err(|_| ErrorUnauthorized("Invalid WebSocket ticket"))?;
-        if claims.token_type != TokenType::Access {
-            return Err(ErrorUnauthorized("Invalid WebSocket ticket"));
-        }
-        if let Some(reconnect_token) = reconnect_token.as_deref() {
-            match validate_reconnect_token(reconnect_token) {
-                Ok(reconnect_claims)
-                    if reconnect_claims.user_id == claims.user_id
-                        && reconnect_claims.player_id == claims.player_id =>
-                {
-                    reconnect_claims
-                }
-                Ok(_) => {
-                    return Err(ErrorUnauthorized(
-                        "WebSocket ticket does not match reconnect token",
-                    ));
-                }
-                // A valid, newly-issued ticket is sufficient for reconnecting
-                // when the older short-lived reconnect token has expired.
-                Err(_) => claims,
-            }
-        } else {
-            claims
-        }
-    } else if let Some(ref reconnect_token_str) = reconnect_token {
-        // Preserve reconnect-token-only clients predating WebSocket tickets.
-        validate_reconnect_token(reconnect_token_str)?
-    } else {
-        // Validate regular JWT token from header
-        if let Some(header) = auth_header {
-            if !header.starts_with("Bearer ") {
-                return Err(ErrorUnauthorized("Invalid authorization token format"));
-            }
-            let token = &header[7..];
-            validate_access_token(token)?
-        } else {
-            return Err(ErrorUnauthorized("Missing authorization token"));
-        }
-    };
-
-    let game_id = req.match_info().get("game_id").unwrap_or("").to_string();
-    let session_id = Uuid::new_v4().to_string();
-
-    // BE-200: cap frame and message size to 16 KiB — well above the largest
-    // legitimate chess message (full board sync) and far below the default
-    // that would let a client allocate unbounded server memory.
-    const MAX_WS_FRAME_SIZE: usize = 16 * 1024; // 16 KiB
-
-    ws::WsResponseBuilder::new(
-        WsSession {
-            game_id,
-            lobby: lobby.get_ref().clone(),
-            connection_tracker: connection_tracker.get_ref().clone(),
-            redis: redis.get_ref().clone(),
-            moderator: ChatModerator::global(),
-            hb: std::time::Instant::now(),
-            user_id: claims.user_id,
-            player_id: claims.player_id,
-            username: claims.username,
-            session_id,
-            is_spectator,
-            redis_sub_task: None,
-            move_order: MoveOrderGuard::new(),
-            db_pool: db_pool.map(|p| p.get_ref().clone()),
-            white_time_ms: 0,
-            black_time_ms: 0,
-            last_move_ms: 0,
-            clocks_initialized: false,
-            session_limiter: crate::rate_limiter::SessionRateLimiter::new(
-                crate::rate_limiter::SessionRateLimitConfig::default(),
-            ),
-        },
-        &req,
-        stream,
-    )
-    .frame_size(MAX_WS_FRAME_SIZE)
-    .start()
-}
-
-/// Validate access token
 fn validate_access_token(token: &str) -> Result<Claims, Error> {
     let secret =
         env::var("JWT_SECRET_KEY").unwrap_or_else(|_| "development_secret_key".to_string());
@@ -1517,3 +1392,4 @@ mod tests {
             .unwrap();
     }
 }
+        }

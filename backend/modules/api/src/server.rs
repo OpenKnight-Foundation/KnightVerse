@@ -2,7 +2,6 @@
 
 // --- Admin audit-log handlers ---
 use crate::admin::{list_actions, record_action};
-<<<<<<< HEAD
 
 // --- AI handlers: move suggestions and position analysis ---
 use crate::ai::{analyze_position, get_ai_suggestion};
@@ -10,7 +9,7 @@ use crate::ai::{analyze_position, get_ai_suggestion};
 use crate::auth::{login, logout, logout_all, refresh, register};
 use crate::config::AppConfig;
 // --- Game lifecycle handlers ---
-=======
+
 use crate::ai::{ai_health, analyze_position, get_ai_suggestion};
 use crate::auth::{
     issue_ws_ticket, login, logout, logout_all, refresh, register, resend_verification,
@@ -18,7 +17,7 @@ use crate::auth::{
 };
 use crate::config::AppConfig;
 use service::engine_pool::EnginePool;
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
 use crate::games::{
     abandon_game, complete_game, create_game, get_game, import_game, join_game, list_games,
     make_move,
@@ -64,14 +63,13 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::openapi::ApiDoc;
 
-<<<<<<< HEAD
 /// Health check endpoint
 /// Lightweight liveness probe; does not touch any dependencies.
-=======
+
 /// Liveness endpoint — reports only that the process is up and serving HTTP.
 /// Dependency checks live in [`readiness`] so a flaky DB/Redis doesn't get the
 /// pod restarted, only taken out of rotation.
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
 async fn health() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({"status": "ok"}))
 }
@@ -207,7 +205,6 @@ pub async fn main() -> std::io::Result<()> {
     // (.ok() ignores a missing file, e.g. in production where env is injected)
     dotenv().ok();
 
-<<<<<<< HEAD
     // Initialize structured logger with JSON output in release builds
     {
         use tracing_subscriber::EnvFilter;
@@ -232,13 +229,13 @@ pub async fn main() -> std::io::Result<()> {
     // Load configuration from environment — critical secrets have no fallbacks (BE-27)
     let server_addr = env::var("SERVER_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     // Only validated here; the DB pool reads DATABASE_URL itself in from_env()
-=======
+
     // BE-183: tracing + optional OpenTelemetry OTLP export.
     let _telemetry_guard = crate::telemetry::init_tracing();
 
     // Load configuration from environment — critical secrets have no fallbacks (BE-27)
     let server_addr = env::var("SERVER_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
     let _database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set in .env");
 
     // JWT: strict env — crash on missing/insecure secret
@@ -262,7 +259,6 @@ pub async fn main() -> std::io::Result<()> {
     );
 
     // Run database migrations against the primary
-<<<<<<< HEAD
     eprintln!("Running database migrations...");
     match Migrator::up(db_pool.primary(), None).await {
         Ok(_) => eprintln!("Database migrations completed successfully"),
@@ -271,7 +267,6 @@ pub async fn main() -> std::io::Result<()> {
             eprintln!("Warning: Failed to run database migrations: {}", e);
         }
     }
-=======
     info!("Running database migrations");
     Migrator::up(db_pool.primary(), None).await.map_err(|e| {
         error!(error = %e, "Database migrations failed; refusing to start");
@@ -281,9 +276,8 @@ pub async fn main() -> std::io::Result<()> {
         )
     })?;
     info!("Database migrations completed successfully");
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
 
-    // Wrap in Arc so all workers and actors can share one pool
+
     let db_pool = Arc::new(db_pool);
 
     // Create a shared LobbyState actor
@@ -324,13 +318,12 @@ pub async fn main() -> std::io::Result<()> {
     info!("Starting HTTP server on {}", server_addr);
 
     // Define the app factory closure
-<<<<<<< HEAD
     // Actix calls this once per worker thread, so every shared resource is
     // cloned inside it (cheap: Arc / handle clones).
-=======
+
     // Cloned before `app_factory` takes ownership of `db_pool` (BE-199 purge job).
     let purge_pool = (*db_pool).clone();
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
     let app_factory = move || {
         let db_pool = db_pool.clone();
         let jwt_service = jwt_service.clone();
@@ -412,13 +405,11 @@ pub async fn main() -> std::io::Result<()> {
         );
 
         // BE-46: Redis-backed IdempotencyMiddleware for mutating financial, staking & tournament requests
-<<<<<<< HEAD
         // NOTE: currently constructed but not `.wrap()`ed on any scope below
         // (underscore prefix silences the unused warning).
         let _idempotency_middleware = IdempotencyMiddleware::new(rate_limiter_pool.clone());
-=======
+
         let idempotency_middleware = IdempotencyMiddleware::new(rate_limiter_pool.clone());
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
 
         App::new()
             // Tags each request with an ID for log correlation
@@ -530,7 +521,6 @@ pub async fn main() -> std::io::Result<()> {
                     .service(refresh)
                     .service(issue_ws_ticket)
                     .service(logout)
-<<<<<<< HEAD
                     .service(logout_all),
             )
             // Same auth handlers mounted under the /api/v1 prefix (alias for API versioning consistency)
@@ -543,7 +533,14 @@ pub async fn main() -> std::io::Result<()> {
                     .service(refresh)
                     .service(logout)
                     .service(logout_all),
-=======
+            )
+            // Tournament routes (with Idempotency protection)
+            // NOTE: placeholder handler returning a canned success; idempotency
+            // middleware is not actually attached yet.
+            .service(
+                web::scope("/v1/tournaments")
+                    .wrap(idempotency_middleware.clone())
+
                     .service(logout_all)
                     .service(forgot_password)
                     .service(reset_password)
@@ -556,14 +553,31 @@ pub async fn main() -> std::io::Result<()> {
                             ))
                             .route("", web::get().to(list_auth_events)),
                     ),
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
             )
             // Tournament routes (with Idempotency protection)
-            // NOTE: placeholder handler returning a canned success; idempotency
-            // middleware is not actually attached yet.
             .service(
                 web::scope("/v1/tournaments")
                     .wrap(idempotency_middleware.clone())
+                    .wrap(JwtAuthMiddleware::new_with_redis(
+                        jwt_secret.clone(),
+                        jwt_expiration,
+                        Some(redis_pool.clone()),
+                    ))
+                    // BE-135: Swiss round generation, previously unreachable
+                    // because nothing depended on the `pairing` crate.
+                    .route("", web::get().to(crate::tournaments::list_tournaments))
+                    .route("", web::post().to(crate::tournaments::create_tournament))
+                    .route("/{id}/pairings", web::post().to(crate::pairings::build_pairing_round))
+                    .route(
+                        "/{id}/register",
+                        web::post().to(crate::tournaments::register_for_tournament),
+                    ),
+            )
+            // Canonical v1 tournament routes. Keep the /api/v1 aliases above
+            // for clients already using that route shape.
+            .service(
+                web::scope("/v1/tournaments")
+
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
@@ -642,12 +656,10 @@ pub async fn main() -> std::io::Result<()> {
             // Live game connection; no JWT middleware on the scope, so any
             // authentication must happen inside `ws_route`
             .service(web::scope("/v1/ws").route("/game/{game_id}", web::get().to(ws_route)))
-<<<<<<< HEAD
             // Matchmaking routes
             // Routes are defined in the matchmaking crate and mounted under /v1
             .service(web::scope("/v1").configure(matchmaking::routes::config))
-=======
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
             // AI routes
             // JWT-protected: move suggestions, position analysis, Lc0 engine access
             .service(
@@ -701,10 +713,8 @@ pub async fn main() -> std::io::Result<()> {
             )
     };
 
-<<<<<<< HEAD
     // Bind the listener; `?` propagates any bind error (e.g. port in use)
     let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
-=======
     // BE-199: purge expired refresh, verification and reset tokens on startup
     // then every hour so stale rows don't accumulate indefinitely.
     {
@@ -739,7 +749,7 @@ pub async fn main() -> std::io::Result<()> {
     }
 
         let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
 
     // Optional override of the worker thread count (defaults to number of CPU cores)
     if let Ok(workers_str) = env::var("WORKERS") {
@@ -788,9 +798,6 @@ pub async fn main() -> std::io::Result<()> {
 
     // Block until the server has fully stopped
     server.await
-<<<<<<< HEAD
-}
-=======
 }
 
 #[cfg(test)]
@@ -911,4 +918,4 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+

@@ -179,10 +179,10 @@ pub async fn verify_reward_token(
 /// Register all puzzle-related API routes.
 ///
 /// Routes (all under `/v1/puzzles`):
-///   - GET  ``               list puzzles
-///   - GET  `/{puzzle_id}`   fetch one puzzle
-///   - POST `/submit`        submit a solution (auth required)
-///   - POST `/verify-token`  verify a reward token
+///   - GET  `/v1/puzzles`               list puzzles
+///   - GET  `/v1/puzzles/{puzzle_id}`   fetch one puzzle
+///   - POST `/v1/puzzles/submit`        submit a solution (auth required)
+///   - POST `/v1/puzzles/verify-token`  verify a reward token
 pub fn configure_puzzle_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/v1/puzzles")

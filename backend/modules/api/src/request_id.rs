@@ -1,9 +1,5 @@
-<<<<<<< HEAD
 // Middleware that attaches a unique request ID to every request/response,
 // so logs and client reports can be correlated.
-=======
-
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::{HeaderName, HeaderValue};
 use actix_web::{Error, HttpMessage};
@@ -13,14 +9,11 @@ use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
-<<<<<<< HEAD
 /// Factory type registered with `App::wrap(...)`.
 /// Actix calls `new_transform` to wrap the inner service with the real middleware.
-=======
 const REQUEST_ID_HEADER: &str = "X-Request-ID";
 const MAX_REQUEST_ID_LENGTH: usize = 128;
 
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
 pub struct RequestIdMiddleware;
 
 // `Transform` is the "middleware factory" trait: it builds the actual middleware
@@ -75,7 +68,6 @@ where
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-<<<<<<< HEAD
         // Create a tracing span tagged with the request ID for log correlation.
         // NOTE: the guard is dropped when `call` returns, so the span only covers this
         // synchronous part, not the async handling of the request below.
@@ -83,7 +75,7 @@ where
         let _enter = span.enter();
 
         // Store the ID in request extensions so handlers/other middleware can read it
-=======
+
         let span = tracing::info_span!(
             "request",
             request_id = %request_id,
@@ -94,13 +86,12 @@ where
         // BE-183: parent the request span under a trace derived from the request id
         // so request id and trace id are the same value for UUID ids.
         let _ = span.set_parent(crate::telemetry::request_parent_context(&request_id));
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
         req.extensions_mut().insert(request_id.clone());
 
         // Start the inner service; it runs when the future below is awaited
         let fut = self.service.call(req);
 
-<<<<<<< HEAD
         Box::pin(async move {
             let mut res = fut.await?;
             // Echo the ID back on the response so clients can quote it in bug reports
@@ -108,7 +99,6 @@ where
                 .insert("X-Request-ID".parse().unwrap(), request_id.parse().unwrap());
             Ok(res)
         })
-=======
         Box::pin(
             async move {
                 let mut res = fut.await?;
@@ -125,7 +115,6 @@ where
             }
             .instrument(span),
         )
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
     }
 }
 
@@ -149,27 +138,24 @@ mod tests {
 
     // With no incoming header, the middleware should generate a valid UUID
     #[actix_web::test]
-<<<<<<< HEAD
     async fn test_request_id_generated_when_missing() {
         // Minimal app: the middleware plus a handler that just returns 200
         let app = test::init_service(App::new().wrap(RequestIdMiddleware).route(
             "/",
             actix_web::web::get().to(|| async { HttpResponse::Ok() }),
         ))
-=======
     async fn generates_request_id_when_missing() {
         let app = test::init_service(
             App::new()
                 .wrap(RequestIdMiddleware)
                 .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
         )
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
         .await;
 
         let req = test::TestRequest::get().uri("/").to_request();
         let resp = test::call_service(&app, req).await;
 
-<<<<<<< HEAD
         let request_id = resp.headers().get("X-Request-ID");
         assert!(request_id.is_some());
         let id_str = request_id.unwrap().to_str().unwrap();
@@ -180,21 +166,22 @@ mod tests {
 
     // A client-supplied ID should be preserved and echoed back unchanged
     #[actix_web::test]
-    async fn test_request_id_passed_through() {
-        let app = test::init_service(App::new().wrap(RequestIdMiddleware).route(
-            "/",
-            actix_web::web::get().to(|| async { HttpResponse::Ok() }),
-        ))
+    async fn preserves_valid_incoming_request_id() {
+        let app = test::init_service(
+            App::new()
+                .wrap(RequestIdMiddleware)
+                .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
+        )
         .await;
 
         let req = test::TestRequest::get()
             .uri("/")
-            .insert_header(("X-Request-ID", "custom-id-123"))
+            .insert_header((REQUEST_ID_HEADER, "custom-id-123"))
             .to_request();
+
         let resp = test::call_service(&app, req).await;
 
-=======
->>>>>>> cc555c29dc3d051162f3d88e97de74e0c910604f
+
         let request_id = resp
             .headers()
             .get(REQUEST_ID_HEADER)

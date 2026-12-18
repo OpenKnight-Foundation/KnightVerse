@@ -192,3 +192,32 @@ mod tests {
         assert_eq!(delta_ai_requests, 1000.0);
     }
 }
+
+    #[test]
+    fn test_ws_role_and_message_counters() {
+        init();
+        let metrics = crate::metrics::init_metrics();
+        let before = metrics
+            .ws_connections_by_role
+            .with_label_values(&["player"])
+            .get();
+        crate::metrics::increment_ws_connection_role("player");
+        assert_eq!(
+            metrics
+                .ws_connections_by_role
+                .with_label_values(&["player"])
+                .get(),
+            before + 1.0
+        );
+        crate::metrics::decrement_ws_connection_role("player");
+        crate::metrics::inc_ws_message_received("move");
+        crate::metrics::inc_ws_message_sent("state");
+        crate::metrics::inc_ws_disconnect("client");
+        assert!(
+            metrics
+                .ws_messages_received_total
+                .with_label_values(&["move"])
+                .get()
+                >= 1.0
+        );
+    }

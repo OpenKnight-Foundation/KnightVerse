@@ -60,6 +60,60 @@ async fn health() -> impl Responder {
 const READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Ping the primary database, failing if it errors or exceeds `timeout`.
+
+/// Fixed advisory lock key for schema migrations (arbitrary stable i64).
+const MIGRATION_ADVISORY_LOCK_KEY: i64 = 7_211_201_824;
+
+/// Acquire `pg_advisory_lock`, run SeaORM migrations, then unlock.
+/// Bounded wait: retries until the lock is free or `timeout` elapses.
+async fn run_migrations_with_advisory_lock(
+    conn: &sea_orm::DatabaseConnection,
+) -> Result<(), String> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let timeout = std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + timeout;
+    let replica_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "api".into());
+
+    loop {
+        let locked: bool = conn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_try_advisory_lock($1) AS locked",
+                [MIGRATION_ADVISORY_LOCK_KEY.into()],
+            ))
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|row| row.try_get::<bool>("", "locked").ok())
+            .unwrap_or(false);
+
+        if locked {
+            info!(%replica_id, "Acquired migration advisory lock");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out after {}s waiting for migration advisory lock (held by another replica)",
+                timeout.as_secs()
+            ));
+        }
+        info!(%replica_id, "Waiting for migration advisory lock held by another replica");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+
+    let result = Migrator::up(conn, None).await;
+    // Always release the lock
+    let _ = conn
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_unlock($1)",
+            [MIGRATION_ADVISORY_LOCK_KEY.into()],
+        ))
+        .await;
+    info!(%replica_id, "Released migration advisory lock");
+    result.map_err(|e| e.to_string())
+}
+
 async fn check_db(
     conn: &sea_orm::DatabaseConnection,
     timeout: std::time::Duration,
@@ -202,9 +256,11 @@ pub async fn main() -> std::io::Result<()> {
         db_pool.has_replica()
     );
 
-    // Run database migrations against the primary
+    // Run database migrations against the primary under a PostgreSQL advisory
+    // lock so concurrent replicas (rolling deploy / autoscaling) do not apply
+    // the same migration twice (BE-212).
     info!("Running database migrations");
-    Migrator::up(db_pool.primary(), None).await.map_err(|e| {
+    run_migrations_with_advisory_lock(db_pool.primary()).await.map_err(|e| {
         error!(error = %e, "Database migrations failed; refusing to start");
         std::io::Error::new(
             std::io::ErrorKind::Other,

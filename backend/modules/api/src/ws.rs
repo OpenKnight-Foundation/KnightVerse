@@ -613,6 +613,9 @@ impl Actor for WsSession {
     type Context = ws::WebsocketContext<Self>;
 
     fn started(&mut self, ctx: &mut Self::Context) {
+        let role = if self.is_spectator { "spectator" } else { "player" };
+        crate::metrics::increment_ws_connection_role(role);
+
         self.hb(ctx);
 
         let addr: Recipient<WsMessage> = ctx.address().recipient();
@@ -646,6 +649,10 @@ impl Actor for WsSession {
     }
 
     fn stopped(&mut self, ctx: &mut Self::Context) {
+        let role = if self.is_spectator { "spectator" } else { "player" };
+        crate::metrics::decrement_ws_connection_role(role);
+        crate::metrics::inc_ws_disconnect("client");
+
         info!(
             "WebSocket disconnected for game: {} (spectator={})",
             self.game_id, self.is_spectator

@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from gpu_worker.config import GPUConfig, WorkerConfig
-from gpu_worker.models import AnalysisRequest
+from gpu_worker.models import AnalysisRequest, WorkerStatus
 from gpu_worker.pool import WorkerPool
 
 
@@ -14,6 +14,7 @@ class FakePoolWorker:
         self.config = config
         self.worker_id = f"worker-{config.gpu.device_id}"
         self.load = 0
+        self.status = WorkerStatus.IDLE
         self.started = False
         self.stopped = False
         self.assigned_requests: list[str] = []
@@ -67,3 +68,22 @@ async def test_pool_dispatches_to_least_loaded_worker() -> None:
     assert {result.best_move for result in results} == {"move-worker-0", "move-worker-1"}
     assert len(status) == 2
     assert {entry.worker_id for entry in status} == {"worker-0", "worker-1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_status", [WorkerStatus.ERROR, WorkerStatus.OFFLINE])
+async def test_pool_skips_unassignable_workers(bad_status: WorkerStatus) -> None:
+    configs = [
+        WorkerConfig(gpu=GPUConfig(device_id=0), max_concurrent_analyses=1),
+        WorkerConfig(gpu=GPUConfig(device_id=1), max_concurrent_analyses=1),
+    ]
+    pool = WorkerPool(configs, [], worker_factory=FakePoolWorker)
+    await pool.start_all()
+    pool._workers[0].status = bad_status
+
+    request = AnalysisRequest(fen="8/8/8/8/8/8/8/K6k w - - 0 1")
+    result = await pool.submit(request)
+    await pool.shutdown_all()
+
+    assert result.best_move == "move-worker-1"
+    assert pool._workers[0].assigned_requests == []

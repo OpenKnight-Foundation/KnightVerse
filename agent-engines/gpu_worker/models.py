@@ -90,6 +90,7 @@ class WorkerStatus(str, Enum):
     IDLE = "idle"
     BUSY = "busy"
     ERROR = "error"
+    OFFLINE = "offline"
     SHUTTING_DOWN = "shutting_down"
 
 

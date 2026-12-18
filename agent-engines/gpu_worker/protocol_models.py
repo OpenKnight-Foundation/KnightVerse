@@ -129,5 +129,5 @@ class ErrorMessage(Versioned):
 
 
 class NLErrorMessage(Versioned):
-    type: Literal["nl_error"] = "nl_error"
-    payload: NLErrorPayload
+    type: Literal["error"] = "error"
+    payload: ErrorPayload

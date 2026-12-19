@@ -1,16 +1,37 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
+import os
+import signal
+import sys
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from enum import Enum
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, List, Optional
+from http import HTTPStatus
+from typing import Dict, Any, Coroutine, List, Optional
 
 from gpu_worker.anomaly import BotFarmAnomalyDetector
-from gpu_worker.config import WorkerConfig
+from gpu_worker.config import WorkerConfig, resolve_engine_path
+from gpu_worker.protocol_messages import (
+    analysis_complete_message,
+    error_message,
+    nl_complete_message,
+    nl_error_message,
+    thinking_message,
+    version_of,
+)
+from gpu_worker.protocol_models import PROTOCOL_VERSION
+from gpu_worker.settings import (
+    Settings,
+    SettingsError,
+    load_settings,
+    validate_auth_settings,
+)
 from gpu_worker.pool import WorkerPool
 from gpu_worker.decentralized_orchestrator import DecentralizedOrchestrator
 from gpu_worker.models import AnalysisRequest, AnalysisResult, NodeInfo
@@ -25,13 +46,21 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from websockets.asyncio.server import serve as ws_serve
+from websockets.frames import CloseCode
+from gpu_worker.rate_limiter import RateLimiter
 
-# Configure logging with a professional format
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+from gpu_worker.logging_context import configure_logging, set_connection_id, set_request_id, clear_context_vars
+
+# Configure logging according to the LOG_FORMAT environment variable.
+configure_logging(os.environ.get("LOG_FORMAT", "text"))
+
 logger = logging.getLogger("KnightVerse.AgentEngine")
+
+# Plain-HTTP probe paths served on the WebSocket port (no credential needed).
+HEALTH_PATH = "/healthz"
+READY_PATH = "/readyz"
+AUTH_CLOSE_REASON = "authentication required"
 
 class EngineType(Enum):
     STOCKFISH = "stockfish"
@@ -61,10 +90,19 @@ class AgentEngineOrchestrator:
     Features auto-scaling, load balancing, and resource optimization.
     """
     
-    def __init__(self, node_id: Optional[str] = None):
-        self.config = WorkerConfig()
+    def __init__(
+        self, node_id: Optional[str] = None, settings: Optional[Settings] = None
+    ):
+        self.settings = settings or load_settings()
+        self.config = WorkerConfig(
+            engine_backend=self.settings.engine_backend,
+            engine_path=resolve_engine_path(
+                self.settings.engine_backend, self.settings
+            ),
+            max_concurrent_analyses=self.settings.max_concurrent_analyses,
+        )
         self.bot_farm_detector = BotFarmAnomalyDetector()
-        self.pool = WorkerPool([self.config], anomaly_detector=self.bot_farm_detector)
+        self.pool = WorkerPool([self.config], [], anomaly_detector=self.bot_farm_detector)
         self.nl_agent = NaturalLanguageAgent(self.pool)
         self.decentralized = DecentralizedOrchestrator(self.pool, node_id=node_id)
         self.resource_optimizer = ResourceOptimizer()
@@ -74,82 +112,188 @@ class AgentEngineOrchestrator:
         self._resource_allocations: Dict[str, ResourceLimits] = {}
         # Track active WebSocket connections to push updates
         self._active_connections: Dict[str, Any] = {}
+        self._ws_server = None
+        # Flipped once the worker pool has started; /readyz also requires at
+        # least one assignable worker.
+        self._engines_started = False
 
-    async def websocket_handler(self, websocket, path):
+    # ------------------------------------------------------------------
+    # Health and readiness probes
+    # ------------------------------------------------------------------
+
+    def is_ready(self) -> bool:
+        """Whether the engines can take traffic: the pool has a ready worker.
+
+        Only inspects worker state; it never runs an engine analysis.
+        """
+        return self._engines_started and self.decentralized.pool.ready_worker_count() > 0
+
+    def process_http_request(self, connection, request):
+        """websockets ``process_request`` hook serving the HTTP probes.
+
+        ``GET /healthz`` answers 200 while the process is up. ``GET /readyz``
+        answers 200 once the engines are ready and 503 until then. Any other
+        path continues with the normal WebSocket handshake.
+        """
+        path = request.path.split("?", 1)[0]
+        if path == HEALTH_PATH:
+            return connection.respond(HTTPStatus.OK, "ok\n")
+        if path == READY_PATH:
+            if self.is_ready():
+                return connection.respond(HTTPStatus.OK, "ready\n")
+            return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "not ready\n")
+        return None
+
+    # ------------------------------------------------------------------
+    # Authentication
+    # ------------------------------------------------------------------
+
+    def _authentication_failure(self, websocket) -> Optional[str]:
+        """Return why the handshake credential is unacceptable, or None if it is valid.
+
+        Clients send the shared secret as ``Authorization: Bearer <token>``.
+        The token is never logged and never read from the URL.
+        """
+        expected = self.settings.agent_engine_token.get_secret_value()
+        if not expected:
+            # Only reachable in development: start() refuses to run in
+            # production without a token.
+            return None
+        request = getattr(websocket, "request", None)
+        header = request.headers.get("Authorization") if request is not None else None
+        if not header:
+            return "missing credential"
+        scheme, _, credential = header.strip().partition(" ")
+        credential = credential.strip()
+        if scheme.lower() != "bearer" or not credential:
+            return "malformed credential"
+        if not hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+            return "invalid credential"
+        return None
+
+    # ------------------------------------------------------------------
+    # WebSocket handling
+    # ------------------------------------------------------------------
+
+    async def websocket_handler(self, websocket):
         """Handle incoming WebSocket connections with real-time push updates.
-        
-        Supports both analysis requests and natural language requests,
-        pushing thinking state updates and final results without client polling.
+
+        The client must present a valid credential; otherwise the connection
+        is closed with a policy-violation code before any message is read.
+
+        Analysis and natural-language requests run as concurrent tasks, at
+        most ``AGENT_WS_MAX_CONCURRENT_REQUESTS`` per connection. Results are
+        sent as each one finishes, tagged with their request id, and the
+        server keeps reading new messages while earlier requests run.
         """
         connection_id = str(uuid.uuid4())
+        request = getattr(websocket, "request", None)
+        path = request.path if request is not None else "/"
+
+        failure = self._authentication_failure(websocket)
+        if failure is not None:
+            logger.warning(
+                "Rejected WebSocket connection %s from %s: %s",
+                connection_id,
+                getattr(websocket, "remote_address", None),
+                failure,
+            )
+            await websocket.close(CloseCode.POLICY_VIOLATION, AUTH_CLOSE_REASON)
+            return
+
+        set_connection_id(connection_id)
         self._active_connections[connection_id] = websocket
-        logger.info(f"New WebSocket connection: {connection_id}")
-        
+        logger.info(f"New WebSocket connection: {connection_id} (path={path})")
+
+        # The semaphore is acquired *before* a task is created, so a client
+        # can never have more than the limit in flight; once it is reached the
+        # read loop waits, which applies backpressure to the client.
+        semaphore = asyncio.Semaphore(self.settings.agent_ws_max_concurrent_requests)
+        tasks: set[asyncio.Task] = set()
+
+        def _on_done(task: asyncio.Task) -> None:
+            tasks.discard(task)
+            semaphore.release()
+
+        async def dispatch(coro: Coroutine[Any, Any, None]) -> None:
+            try:
+                await semaphore.acquire()
+            except BaseException:
+                coro.close()
+                raise
+            task = asyncio.create_task(coro)
+            tasks.add(task)
+            task.add_done_callback(_on_done)
+
         try:
             async for message in websocket:
                 try:
                     request_data = json.loads(message)
+                    if version_of(request_data) != PROTOCOL_VERSION:
+                        await websocket.send(json.dumps(error_message(
+                            f"Unsupported protocol version: {request_data.get('version')}"
+                        )))
+                        continue
                     request_type = request_data.get("type", "analysis")
-                    
+
                     if request_type == "nl_request":
-                        # Handle natural language request with real-time updates
                         nl_request = NLAnalysisRequest(**request_data["payload"])
                         request_id = nl_request.request_id
-                        
-                        # Push initial thinking state
-                        await websocket.send(json.dumps({
-                            "type": "nl_thinking",
-                            "payload": {
-                                "request_id": request_id,
-                                "status": "processing",
-                                "message": "Analyzing your request..."
-                            }
-                        }))
-                        
-                        # Process the NL request asynchronously
-                        asyncio.create_task(self._process_nl_request(websocket, nl_request))
-                        
+
+                        await websocket.send(json.dumps(thinking_message(
+                            request_id, "processing", "Analyzing your request..."
+                        )))
+
+                        await dispatch(self._process_nl_request(websocket, nl_request))
+
                     elif request_type == "analysis":
-                        # Standard analysis request — honours opponent_elo if present
-                        # so the engine difficulty is scaled dynamically.
                         payload = request_data["payload"]
-                        request = EloAnalysisRequest(**payload)
-                        result = await self.decentralized.submit_task(request)
-                        await websocket.send(json.dumps({
-                            "type": "analysis_complete",
-                            "payload": result.model_dump()
-                        }))
+                        analysis_request = EloAnalysisRequest(**payload)
+                        await dispatch(self._process_analysis_request(websocket, analysis_request))
                     else:
-                        await websocket.send(json.dumps({
-                            "error": f"Unknown request type: {request_type}"
-                        }))
-                        
-                except (json.JSONDecodeError, TypeError, ValueError) as e:
-                    await websocket.send(json.dumps({"error": str(e)}))
-                    
+                        await websocket.send(json.dumps(error_message(
+                            f"Unknown request type: {request_type}"
+                        )))
+
+                except (json.JSONDecodeError, TypeError, ValueError, KeyError) as e:
+                    await websocket.send(json.dumps(error_message(str(e))))
+
         except websockets.exceptions.ConnectionClosed:
             logger.info(f"WebSocket connection closed: {connection_id}")
         finally:
-            # Clean up connection
-            if connection_id in self._active_connections:
-                del self._active_connections[connection_id]
-    
+            # Nobody is left to receive these results; free the capacity.
+            for task in list(tasks):
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._active_connections.pop(connection_id, None)
+
+    async def _process_analysis_request(self, websocket, request: EloAnalysisRequest) -> None:
+        """Run one analysis and send its result (or error) tagged with the request id."""
+        set_request_id(request.id)
+        try:
+            result = await self.decentralized.submit_task(request)
+            await websocket.send(json.dumps(
+                analysis_complete_message(result.model_dump())
+            ))
+        except websockets.exceptions.ConnectionClosed:
+            logger.info(f"Connection closed before analysis {request.id} could be delivered")
+        except Exception as e:
+            logger.error(f"Error processing analysis request {request.id}: {e}", exc_info=True)
+            with suppress(websockets.exceptions.ConnectionClosed):
+                await websocket.send(json.dumps(error_message(str(e), request_id=request.id)))
+
     async def _process_nl_request(self, websocket, request: NLAnalysisRequest):
         """Process a natural language request and push all updates through WebSocket."""
         request_id = request.request_id
-        
+        if request_id:
+            set_request_id(request_id)
+
         try:
-            # Push intermediate status update
-            await websocket.send(json.dumps({
-                "type": "nl_thinking",
-                "payload": {
-                    "request_id": request_id,
-                    "status": "analyzing",
-                    "message": "Running chess engine analysis..."
-                }
-            }))
-            
-            # Process the request using the NL agent
+            await websocket.send(json.dumps(thinking_message(
+                request_id, "analyzing", "Running chess engine analysis..."
+            )))
+
             response = await self.nl_agent.process_request(
                 user_input=request.user_input,
                 fen=request.fen,
@@ -157,35 +301,64 @@ class AgentEngineOrchestrator:
                 complexity=request.complexity,
                 context=request.context
             )
-            
-            # Push final completion status
-            await websocket.send(json.dumps({
-                "type": "nl_complete",
-                "payload": response.to_dict()
-            }))
-            
+
+            await websocket.send(json.dumps(nl_complete_message(response.to_dict())))
+
             logger.info(f"Completed NL request {request_id}: intent={response.intent.value}")
-            
+
+        except websockets.exceptions.ConnectionClosed:
+            logger.info(f"Connection closed before NL request {request_id} could be delivered")
         except Exception as e:
             logger.error(f"Error processing NL request {request_id}: {e}", exc_info=True)
-            # Push error status
-            await websocket.send(json.dumps({
-                "type": "nl_error",
-                "payload": {
-                    "request_id": request_id,
-                    "error": str(e)
-                }
-            }))
+            with suppress(websockets.exceptions.ConnectionClosed):
+                await websocket.send(json.dumps(nl_error_message(request_id, str(e))))
 
     async def start(self):
-        """Start the orchestrator services."""
-        await self.decentralized.start()
-        start_server = websockets.serve(self.websocket_handler, "localhost", 8765)
-        await start_server
-        logger.info("WebSocket server started on ws://localhost:8765")
+        """Start the orchestrator services.
+
+        The server is bound *before* the engines start so that ``/healthz``
+        answers immediately while ``/readyz`` reports 503 until the worker
+        pool is up. Orchestrators should route traffic only once ready.
+        """
+        validate_auth_settings(self.settings)
+        if not self.settings.agent_engine_token.get_secret_value():
+            logger.warning(
+                "AGENT_ENGINE_TOKEN is not set: WebSocket authentication is DISABLED "
+                "(ENVIRONMENT=development). Never run like this in production."
+            )
+
+        host = self.settings.agent_ws_host
+        port = self.settings.agent_ws_port
+        self._ws_server = await ws_serve(
+            self.websocket_handler,
+            host,
+            port,
+            process_request=self.process_http_request,
+        )
+        logger.info(f"WebSocket server started on ws://{host}:{port}")
+
+        try:
+            await self.decentralized.start()
+        except BaseException:
+            await self._close_ws_server()
+            raise
+        self._engines_started = True
+        logger.info("Engines started; readiness probe now reports ready")
+
+    async def _close_ws_server(self) -> None:
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+            self._ws_server = None
 
     async def shutdown(self):
         """Shutdown the orchestrator services."""
+        # Stop advertising readiness first so traffic drains away.
+        self._engines_started = False
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+            self._ws_server = None
         await self.decentralized.shutdown()
 
     async def provision_engine(
@@ -352,7 +525,7 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
     for signal_name in ('SIGINT', 'SIGTERM'):
         loop.add_signal_handler(
-            getattr(asyncio, signal_name),
+            getattr(signal, signal_name),
             handle_shutdown_signal
         )
     
@@ -399,9 +572,16 @@ async def run_demonstration():
     
     await orchestrator.shutdown()
 
+def run() -> None:
+    try:
+        if len(sys.argv) > 1 and sys.argv[1] == "--demo":
+            asyncio.run(run_demonstration())
+        else:
+            asyncio.run(main())
+    except SettingsError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
 if __name__ == "__main__":
-    import sys
-    if len(sys.argv) > 1 and sys.argv[1] == "--demo":
-        asyncio.run(run_demonstration())
-    else:
-        asyncio.run(main())
+    run()

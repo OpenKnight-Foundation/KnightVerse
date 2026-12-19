@@ -1,8 +1,11 @@
 #![no_std]
+mod error;
+pub use error::ContractError;
+
 use soroban_sdk::token::TokenClient;
 use soroban_sdk::{
-    Address, Bytes, BytesN, Env, Map, Symbol, Vec, contract, contracterror, contractimpl,
-    contracttype, symbol_short,
+    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec, contract, contractimpl, contracttype,
+    panic_with_error, symbol_short,
 };
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -15,6 +18,7 @@ pub enum GameState {
     Created,
     InProgress,
     Completed,
+    Escrowed,
     Settled,
     Drawn,
     Forfeited,
@@ -32,7 +36,15 @@ pub struct Game {
     pub moves: Vec<ChessMove>,
     pub created_at: u64,
     pub winner: Option<Address>,
+    pub proof_of_game: BytesN<32>,
     pub last_move_at: u64, // Ledger sequence of last move
+    pub board_fen: Bytes,
+    /// Ledger *timestamp* (Unix seconds) of the last move, or of `join_game`
+    /// if no move has been made yet. Used by `claim_timeout_victory` (SC-50)
+    /// for strict wall-clock deadline validation, distinct from
+    /// `last_move_at` which is ledger-*sequence*-based and backs the older
+    /// `claim_timeout_win` mechanism.
+    pub last_activity_ts: u64,
 }
 
 #[contracttype]
@@ -102,9 +114,12 @@ const TOKEN_CONTRACT: Symbol = symbol_short!("TOKEN");
 const ADMIN_KEY: Symbol = symbol_short!("ADMIN_KEY"); // BytesN<32> ED25519 backend pubkey
 const TREASURY: Symbol = symbol_short!("TREASURY"); // i128 treasury reserve
 const BALANCES: Symbol = symbol_short!("BALANCES"); // Map<Address, i128>
-const USED_NONCE: Symbol = symbol_short!("NONCES"); // Map<u64, bool>
+const PUZZLE_NONCE: Symbol = symbol_short!("PZL_NNC");
 const MAX_STAKE: Symbol = symbol_short!("MAXSTAKE");
 const MAX_PRIZE_POOL: Symbol = symbol_short!("MAXPOOL");
+const FIRST_PUZZLE_NONCE: u64 = 1;
+const PUZZLE_NONCE_TTL_THRESHOLD: u32 = 100_000;
+const PUZZLE_NONCE_TTL_EXTEND_TO: u32 = 500_000;
 
 // Maximum number of proofs accepted by a single claim_puzzle_rewards_batch call.
 // Keeps per-invocation resource usage (CPU/memory/events) bounded.
@@ -124,6 +139,14 @@ const ARBITRATOR: Symbol = symbol_short!("ARBIT"); // Address - dispute arbitrat
 // Game timeout mechanism
 const TIMEOUT_DURATION: Symbol = symbol_short!("T_OUT"); // u64 - ledger sequences before timeout
 
+// Time-locked wager auto-forfeit (SC-50) — ledger-*timestamp*-based, distinct
+// from the sequence-based TIMEOUT_DURATION above. `MOVE_DEADLINE_SECS` is the
+// per-move response window; `TIMEOUT_BUFFER_SECS` is an additional grace
+// period layered on top (e.g. to absorb a temporary backend outage) before
+// `claim_timeout_victory` becomes callable. Both are u64 seconds.
+const MOVE_DEADLINE_SECS: Symbol = symbol_short!("MV_DL_S");
+const TIMEOUT_BUFFER_SECS: Symbol = symbol_short!("TO_BUF_S");
+
 // SEP-10 challenge verification (#529)
 const SEP10_CHALLENGES: Symbol = symbol_short!("S10_CHAL"); // Map<BytesN<32>, u64> nonce → expiry
 const SEP10_VERIFIED: Symbol = symbol_short!("S10_VER"); // Map<Address, bool>
@@ -134,17 +157,44 @@ const MULTISIG_THRESHOLD: Symbol = symbol_short!("MS_THRES"); // u32
 const PENDING_FEE_PROPOSAL: Symbol = symbol_short!("MS_PROP"); // Option<FeeProposal>
 const FEE_PROPOSAL_APPROVALS: Symbol = symbol_short!("MS_APPR"); // Map<Address, bool>
 
+// Persistent Player Profiles (#521) – PERSISTENT storage for long-term availability
+// This key stores all player profile data in Persistent storage rather than Instance storage.
+// This ensures that player statistics and ratings survive contract upgrades and are permanently
+// available on-chain. Each player is keyed by their Address.
+const PLAYER_PROFILES: Symbol = symbol_short!("PL_PROF"); // Map<Address, PlayerProfile> in Persistent storage
 // SEP-40 Oracle clock sync (#533)
 const ORACLE_CONTRACT: Symbol = symbol_short!("ORACLE"); // Address of oracle contract
 
 // Time-lock escrow for tournament prizes (#532)
 const TOURNAMENT_TIMELOCK: Symbol = symbol_short!("TL_DUR"); // u64 - lock duration in ledger sequences
 const TOURNAMENT_ESCROWS: Symbol = symbol_short!("TL_ESC"); // Map<u64, TournamentEscrow>
+const PLAYER_ACTIVE_ESCROWS: Symbol = symbol_short!("PL_ACTV"); // Map<Address, u32>
+
+/// Maximum number of active (non-released) tournament escrows per player
+/// to prevent storage bloat attacks.
+const MAX_ACTIVE_ESCROWS: u32 = 100;
 
 // Pausable extension (SC-11)
 const PAUSED: Symbol = symbol_short!("PAUSED"); // bool - whether contract is paused
 
-// ────────────────────────────────────────────────────────────────────────────
+// Token whitelist (SC-17)
+const ALLOWED_TOKENS: Symbol = symbol_short!("ALLWD_T"); // Vec<Address> - whitelisted token addresses
+
+// Reentrancy guard (#860)
+const R_GUARD: Symbol = symbol_short!("R_GUARD");
+
+// Admin key rotation timelock (#890): 24h = 17280 ledger sequences at 5s/ledger
+const ADMIN_TIMELOCK: Symbol = symbol_short!("ADM_TLK"); // u64 - lock duration (ledger sequences)
+const PENDING_ADMIN_KEY: Symbol = symbol_short!("PEND_ADM"); // Option<BytesN<32>> - proposed new admin key
+const PENDING_ADMIN_TIMESTAMP: Symbol = symbol_short!("PEND_TS"); // u64 - ledger sequence when proposal was made
+/// Admin key rotation timelock duration (default: 17280 ledger sequences = 24 hours at 5s/ledger).
+const ADMIN_TIMELOCK_DURATION: u32 = 17280;
+
+// Contract upgrade timelock: admin must propose a WASM hash, then apply it after the delay.
+const PENDING_UPGRADE_HASH: Symbol = symbol_short!("PEND_UPG");
+const PENDING_UPGRADE_SEQ: Symbol = symbol_short!("PEND_UPS");
+
+// �"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?
 // Multi-sig fee proposal type (#535)
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -166,83 +216,141 @@ pub struct FeeProposal {
 pub struct TournamentEscrow {
     pub escrow_id: u64,
     pub game_id: u64,
+    pub player: Address,
     pub total_amount: i128,
     pub locked_until: u64, // ledger sequence when funds can be released
     pub released: bool,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Errors
+// Puzzle bounty types (#982)
 // ────────────────────────────────────────────────────────────────────────────
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub enum ContractError {
-    GameNotFound = 1,
-    NotYourTurn = 2,
-    GameNotInProgress = 3,
-    InvalidMove = 4,
-    InsufficientFunds = 5,
-    AlreadyJoined = 6,
-    GameFull = 7,
-    NotPlayer = 8,
-    GameAlreadyCompleted = 9,
-    DrawNotAvailable = 10,
-    ForfeitNotAllowed = 11,
-    InvalidPercentage = 12,
-    MismatchedLengths = 13,
-    /// Invalid or already-used backend signature  (#199)
-    Unauthorized = 14,
-    StakeLimitExceeded = 15,
-    /// Game has not timed out yet
-    TimeoutNotReached = 16,
-    /// Timeout feature not configured
-    TimeoutNotConfigured = 17,
-    /// Game is not in a disputable state
-    NotDisputable = 18,
-    /// Dispute not found
-    DisputeNotFound = 19,
-    /// Only arbitrator can resolve disputes
-    NotArbitrator = 20,
-    /// Insufficient dispute fee
-    InsufficientDisputeFee = 21,
-    /// Only the waiting player can claim a timeout win
-    InvalidTimeoutClaimant = 22,
-    /// Settlement or payout has already been processed
-    AlreadySettled = 23,
-    /// Amount value must be positive and within supported bounds
-    InvalidAmount = 24,
-    /// SEP-10 challenge has expired or is invalid (#529)
-    ChallengeExpired = 25,
-    /// SEP-10 challenge nonce already used (#529)
-    ChallengeAlreadyUsed = 26,
-    /// Address has not completed SEP-10 verification (#529)
-    NotVerified = 27,
-    /// Multi-sig: signer is not in the signers list (#535)
-    NotASigner = 28,
-    /// Multi-sig: no pending fee proposal to approve (#535)
-    NoProposal = 29,
-    /// Multi-sig: signer already approved this proposal (#535)
-    AlreadyApproved = 30,
-    /// Multi-sig: threshold must be ≥ 1 and ≤ number of signers (#535)
-    InvalidThreshold = 31,
-    /// Oracle contract not configured (#533)
-    OracleNotConfigured = 32,
-    /// Tournament escrow not found (#532)
-    EscrowNotFound = 33,
-    /// Tournament escrow is still locked (#532)
-    EscrowStillLocked = 34,
-    /// Tournament escrow already released (#532)
-    EscrowAlreadyReleased = 35,
-    /// Total prize pool would exceed the configured limit
-    PrizePoolLimitExceeded = 36,
-    /// claim_puzzle_rewards_batch called with an empty proof list
-    EmptyBatch = 37,
-    /// claim_puzzle_rewards_batch called with more proofs than MAX_BATCH_SIZE
-    BatchTooLarge = 38,
-    /// Contract is paused for emergency halt (SC-11)
-    ContractPaused = 39,
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PuzzleBounty {
+    pub bounty_id: u64,
+    pub puzzle_id: u64,
+    pub creator: Address,
+    pub reward_amount: i128,
+    pub total_submissions: u32,
+    pub max_winners: u32,
+    pub deadline: u64, // ledger sequence
+    pub claimed: bool,
+    pub winner: Option<Address>,
 }
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct BountySubmission {
+    pub solver: Address,
+    pub puzzle_id: u64,
+    pub solution_hash: BytesN<32>,
+    pub submitted_at: u64,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Time-decay penalty types (#986)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PenaltyRecord {
+    pub player: Address,
+    pub penalty_amount: i128,
+    pub issued_at: u64,  // ledger sequence
+    pub expires_at: u64, // ledger sequence when penalty expires
+    pub reason: Bytes,
+    pub decay_rate_bips: u32, // basis points per ledger (e.g., 10 = 0.1%)
+    pub original_amount: i128,
+    pub is_banned: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct DecayConfig {
+    pub min_penalty_threshold: i128, // minimum penalty to trigger decay
+    pub max_decay_duration: u64,     // max ledger sequences for decay
+    pub base_decay_rate_bips: u32,   // default decay rate in basis points
+    pub ban_threshold: i128,         // penalty amount that triggers ban
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Token-gated VIP types (#987)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VipTier {
+    None,
+    Bronze,
+    Silver,
+    Gold,
+    Diamond,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct VipHolder {
+    pub address: Address,
+    pub tier: VipTier,
+    pub token_balance: i128,
+    pub joined_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct VipConfig {
+    pub bronze_threshold: i128,
+    pub silver_threshold: i128,
+    pub gold_threshold: i128,
+    pub diamond_threshold: i128,
+    pub fee_discount_bronze: u32, // basis points discount
+    pub fee_discount_silver: u32,
+    pub fee_discount_gold: u32,
+    pub fee_discount_diamond: u32,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Soulbound trophy types (#994)
+// ────────────────────────────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct Trophy {
+    pub trophy_id: u64,
+    pub owner: Address,
+    pub trophy_type: TrophyType,
+    pub earned_at: u64,
+    pub metadata_uri: String,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrophyType {
+    FirstWin,
+    WinStreak(u32),       // e.g., WinStreak(10) = 10 wins in a row
+    PuzzleMaster,         // Solved 100 puzzles
+    TournamentChampion,   // Won a tournament
+    RatingMilestone(i32), // e.g., RatingMilestone(2000)
+    Custom(BytesN<32>),   // Custom trophy with hash identifier
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct TrophyMetadata {
+    pub trophy_id: u64,
+    pub trophy_type: TrophyType,
+    pub name: String,
+    pub description: String,
+    pub image_uri: String,
+    pub total_minted: u32,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Errors
+// ────────────────────────────────────────────────────────────────────────────
 
 #[contract]
 pub struct GameContract;
@@ -262,12 +370,124 @@ impl GameContract {
     /// - If `TOKEN_CONTRACT` is already set in instance storage.
     pub fn initialize_token(env: Env, admin: Address, token_contract: Address) {
         if env.storage().instance().has(&TOKEN_CONTRACT) {
-            panic!("Contract already initialized");
+            panic_with_error!(&env, ContractError::AlreadyInitialized);
         }
         admin.require_auth();
+        Self::require_token_whitelisted(&env, &token_contract);
         env.storage()
             .instance()
             .set(&TOKEN_CONTRACT, &token_contract);
+    }
+
+    /// Propose a contract WASM upgrade. Restricted to the contract admin address.
+    ///
+    /// The proposal starts a timelock before [`Self::upgrade`] may apply it.
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
+        admin.require_auth();
+        Self::require_contract_admin(&env, &admin);
+
+        env.storage()
+            .instance()
+            .set(&PENDING_UPGRADE_HASH, &wasm_hash);
+        env.storage()
+            .instance()
+            .set(&PENDING_UPGRADE_SEQ, &env.ledger().sequence());
+    }
+
+    /// Apply a previously proposed WASM upgrade after the admin timelock elapses.
+    ///
+    /// Restricted to the contract admin address; the result-signing key has no
+    /// authority over contract code.
+    pub fn upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
+        admin.require_auth();
+        Self::require_contract_admin(&env, &admin);
+
+        let proposed: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&PENDING_UPGRADE_HASH)
+            .unwrap_or_else(|| panic!("No pending upgrade"));
+        if proposed != wasm_hash {
+            panic!("Pending upgrade hash mismatch");
+        }
+
+        let proposed_seq: u64 = env
+            .storage()
+            .instance()
+            .get(&PENDING_UPGRADE_SEQ)
+            .unwrap_or(0);
+        if (env.ledger().sequence() as u64) < proposed_seq + ADMIN_TIMELOCK_DURATION as u64 {
+            panic!("Upgrade timelock active");
+        }
+
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.storage().instance().remove(&PENDING_UPGRADE_HASH);
+        env.storage().instance().remove(&PENDING_UPGRADE_SEQ);
+    }
+
+    /// Add a token address to the whitelist.
+    /// Authorised by the `admin` address — the contract admin once
+    /// `initialize_puzzle_rewards` has been called, or any authorised caller
+    /// before that.
+    pub fn add_whitelisted_token(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        if let Some(stored_admin) = env.storage().instance().get::<_, Address>(&CONTRACT_ADMIN)
+            && admin != stored_admin
+        {
+            panic!("Not admin");
+        }
+        let mut tokens: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&ALLOWED_TOKENS)
+            .unwrap_or(Vec::new(&env));
+        if !tokens.contains(&token) {
+            tokens.push_back(token);
+        }
+        env.storage().instance().set(&ALLOWED_TOKENS, &tokens);
+    }
+
+    /// Remove a token address from the whitelist.
+    /// Only the contract admin may call this.
+    pub fn remove_whitelisted_token(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&CONTRACT_ADMIN)
+            .expect("Not initialized");
+        if admin != stored_admin {
+            panic!("Not admin");
+        }
+        let mut tokens: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&ALLOWED_TOKENS)
+            .unwrap_or(Vec::new(&env));
+        if let Some(pos) = tokens.iter().position(|t| t == token) {
+            tokens.remove(pos as u32);
+        }
+        env.storage().instance().set(&ALLOWED_TOKENS, &tokens);
+    }
+
+    /// Return the current whitelist of permitted token contract addresses.
+    pub fn get_whitelisted_tokens(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&ALLOWED_TOKENS)
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Internal helper — panics if `token` is not in the whitelist.
+    fn require_token_whitelisted(env: &Env, token: &Address) {
+        let tokens: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&ALLOWED_TOKENS)
+            .unwrap_or(Vec::new(env));
+        if !tokens.contains(token) {
+            panic_with_error!(env, ContractError::TokenNotWhitelisted);
+        }
     }
 
     fn token_contract_address(env: &Env) -> Address {
@@ -293,14 +513,13 @@ impl GameContract {
             .get(&CONTRACT_ADMIN)
             .expect("Not initialized");
         if caller != admin {
-            panic!("Not admin");
+            panic_with_error!(&env, ContractError::NotAdmin);
         }
         if env.storage().instance().get(&PAUSED).unwrap_or(false) {
-            panic!("Already paused");
+            panic_with_error!(&env, ContractError::AlreadyPaused);
         }
         env.storage().instance().set(&PAUSED, &true);
-        env.events()
-            .publish((symbol_short!("paused"),), caller);
+        env.events().publish((symbol_short!("paused"),), caller);
     }
 
     /// Unpause the contract — resumes normal operations.
@@ -313,14 +532,13 @@ impl GameContract {
             .get(&CONTRACT_ADMIN)
             .expect("Not initialized");
         if caller != admin {
-            panic!("Not admin");
+            panic_with_error!(&env, ContractError::NotAdmin);
         }
         if !env.storage().instance().get(&PAUSED).unwrap_or(false) {
-            panic!("Not paused");
+            panic_with_error!(&env, ContractError::NotPaused);
         }
         env.storage().instance().set(&PAUSED, &false);
-        env.events()
-            .publish((symbol_short!("unpaused"),), caller);
+        env.events().publish((symbol_short!("unpaused"),), caller);
     }
 
     /// Returns `true` if the contract is currently paused.
@@ -328,11 +546,90 @@ impl GameContract {
         env.storage().instance().get(&PAUSED).unwrap_or(false)
     }
 
-    /// Internal helper — panics with "Contract is paused" when the contract is paused.
+    /// Internal helper — panics with `ContractError::ContractPaused` when the contract is paused.
     fn check_not_paused(env: &Env) {
         if env.storage().instance().get(&PAUSED).unwrap_or(false) {
-            panic!("Contract is paused");
+            panic_with_error!(env, ContractError::ContractPaused);
         }
+    }
+
+    /// Internal helper — returns Err(ContractError::ContractPaused) when the contract is paused.
+    fn require_not_paused(env: &Env) -> Result<(), ContractError> {
+        if env.storage().instance().get(&PAUSED).unwrap_or(false) {
+            return Err(ContractError::ContractPaused);
+        }
+        Ok(())
+    }
+
+    fn require_contract_admin(env: &Env, admin: &Address) {
+        let stored: Address = env
+            .storage()
+            .instance()
+            .get(&CONTRACT_ADMIN)
+            .unwrap_or_else(|| panic!("Not admin"));
+        if admin != &stored {
+            panic!("Not admin");
+        }
+    }
+
+    /// Internal helper — the backend's ED25519 public key stored by `initialize`.
+    /// Returns Err(ContractError::NotInitialized) when it is missing or isn't
+    /// 32 bytes (`initialize` rejects any other length).
+    fn admin_public_key(env: &Env) -> Result<BytesN<32>, ContractError> {
+        let admin_key_bytes: Bytes = env
+            .storage()
+            .instance()
+            .get(&ADMIN_KEY)
+            .ok_or(ContractError::NotInitialized)?;
+        admin_key_bytes
+            .try_into()
+            .map_err(|_| ContractError::NotInitialized)
+    }
+
+    fn puzzle_nonce_key(recipient: &Address) -> (Symbol, Address) {
+        (PUZZLE_NONCE, recipient.clone())
+    }
+
+    fn next_puzzle_nonce(env: &Env, recipient: &Address) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&Self::puzzle_nonce_key(recipient))
+            .unwrap_or(FIRST_PUZZLE_NONCE)
+    }
+
+    fn store_puzzle_nonce(env: &Env, recipient: &Address, next_nonce: u64) {
+        let key = Self::puzzle_nonce_key(recipient);
+        env.storage().persistent().set(&key, &next_nonce);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PUZZLE_NONCE_TTL_THRESHOLD,
+            PUZZLE_NONCE_TTL_EXTEND_TO,
+        );
+    }
+
+    /// Reentrancy guard (#860): reject a call if another guarded call is
+    /// already in progress, then mark the guard entered.
+    ///
+    /// Every function that calls this must call [`non_reentrant_exit`] on
+    /// *every* exit path — success and error alike — exactly once, or the
+    /// guard is left set and every subsequent guarded call on-chain will
+    /// fail with `ReentrantCall` forever.
+    ///
+    /// # Errors
+    /// - [`ContractError::ReentrantCall`] — the guard is already set.
+    fn non_reentrant_enter(env: &Env) -> Result<(), ContractError> {
+        let entered: u32 = env.storage().instance().get(&R_GUARD).unwrap_or(0);
+        if entered != 0 {
+            return Err(ContractError::ReentrantCall);
+        }
+        env.storage().instance().set(&R_GUARD, &1u32);
+        Ok(())
+    }
+
+    /// Release the reentrancy guard (#860). Idempotent — safe to call even
+    /// if the guard was never entered.
+    fn non_reentrant_exit(env: &Env) {
+        env.storage().instance().set(&R_GUARD, &0u32);
     }
 
     /// Gas-optimized tournament payout — single pass, no redundant map reads.
@@ -382,6 +679,8 @@ impl GameContract {
 
         game.player1.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         if winners.len() != percentages.len() {
             return Err(ContractError::MismatchedLengths);
         }
@@ -397,7 +696,13 @@ impl GameContract {
         let mut distributed: i128 = 0;
 
         for i in 0..winners.len() {
-            let pct = percentages.get(i).unwrap();
+            // `winners.len() == percentages.len()` was already checked above,
+            // so `.get(i)` for `i < winners.len()` cannot actually miss —
+            // but a payout loop is exactly the wrong place to trust that
+            // invariant silently. A typed error is safer than a panic (and
+            // than depending on the check above never being separated from
+            // this loop by a future refactor).
+            let pct = percentages.get(i).ok_or(ContractError::MismatchedLengths)?;
             total_pct = total_pct
                 .checked_add(pct)
                 .ok_or(ContractError::InvalidPercentage)?;
@@ -406,7 +711,8 @@ impl GameContract {
             }
             let amount = (total_pool * pct as i128) / 100;
             distributed += amount;
-            payouts.push_back((winners.get(i).unwrap(), amount));
+            let winner = winners.get(i).ok_or(ContractError::MismatchedLengths)?;
+            payouts.push_back((winner, amount));
         }
 
         if total_pct != 100 {
@@ -415,6 +721,8 @@ impl GameContract {
 
         // Dust to first winner
         let remainder = total_pool - distributed;
+
+        Self::non_reentrant_enter(&env)?;
 
         let token_client = Self::token_client(&env);
         let contract_address = env.current_contract_address();
@@ -431,6 +739,7 @@ impl GameContract {
         games.set(game_id, settled_game);
         env.storage().instance().set(&GAMES, &games);
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -459,6 +768,7 @@ impl GameContract {
         env: Env,
         player1: Address,
         wager_amount: i128,
+        initial_board: Bytes,
     ) -> Result<u64, ContractError> {
         Self::check_not_paused(&env);
         let max_stake: i128 = env.storage().instance().get(&MAX_STAKE).unwrap_or(1_000);
@@ -480,10 +790,14 @@ impl GameContract {
 
         player1.require_auth();
 
+        Self::non_reentrant_enter(&env)?;
+
+        Self::require_token_whitelisted(&env, &Self::token_contract_address(&env));
         let token_client = Self::token_client(&env);
         let contract_address = env.current_contract_address();
 
         if token_client.balance(&player1) < wager_amount {
+            Self::non_reentrant_exit(&env);
             return Err(ContractError::InsufficientFunds);
         }
 
@@ -503,7 +817,10 @@ impl GameContract {
             moves: Vec::new(&env),
             created_at: env.ledger().sequence() as u64,
             winner: None,
+            proof_of_game: BytesN::from_array(&env, &[0; 32]),
             last_move_at: env.ledger().sequence() as u64,
+            board_fen: initial_board,
+            last_activity_ts: env.ledger().timestamp(),
         };
 
         let mut games: Map<u64, Game> = env
@@ -529,6 +846,7 @@ impl GameContract {
             (game_counter, player1, wager_amount),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(game_counter)
     }
 
@@ -592,12 +910,16 @@ impl GameContract {
         if total_pool > max_prize_pool {
             return Err(ContractError::PrizePoolLimitExceeded);
         }
-
         player2.require_auth();
+
+        Self::non_reentrant_enter(&env)?;
+
+        Self::require_token_whitelisted(&env, &Self::token_contract_address(&env));
         let token_client = Self::token_client(&env);
         let contract_address = env.current_contract_address();
 
         if token_client.balance(&player2) < game.wager_amount {
+            Self::non_reentrant_exit(&env);
             return Err(ContractError::InsufficientFunds);
         }
 
@@ -607,6 +929,7 @@ impl GameContract {
         game.state = GameState::InProgress;
         game.current_turn = 1;
         game.last_move_at = env.ledger().sequence() as u64;
+        game.last_activity_ts = env.ledger().timestamp();
 
         let mut escrow: Map<Address, i128> = env
             .storage()
@@ -626,6 +949,7 @@ impl GameContract {
             (game_id, game.player1, player2),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -641,6 +965,8 @@ impl GameContract {
     ///                  and must authorise the call.
     /// - `move_data`  — Encoded move payload (e.g. from/to squares as `u32`s);
     ///                  must be non-empty.
+    /// - `game_status` — Ignored. Moves never end a game or pay out (#1551);
+    ///                  settle through `claim_win` / `claim_draw`.
     ///
     /// # Returns
     /// `Ok(())` on success.
@@ -656,6 +982,8 @@ impl GameContract {
         game_id: u64,
         player: Address,
         move_data: Vec<u32>,
+        new_board: Bytes,
+        game_status: u32,
     ) -> Result<(), ContractError> {
         Self::check_not_paused(&env);
         let mut games: Map<u64, Game> = env
@@ -690,12 +1018,38 @@ impl GameContract {
 
         let chess_move = ChessMove {
             player: player.clone(),
-            move_data,
-            timestamp: env.ledger().sequence() as u64,
+            move_data: move_data.clone(),
+            timestamp: env.ledger().timestamp(),
         };
+
+        let mut proof_payload = Bytes::new(&env);
+        proof_payload.append(&game.proof_of_game.clone().into());
+        for m in move_data.iter() {
+            proof_payload.append(&Bytes::from_slice(&env, &m.to_le_bytes()));
+        }
+        proof_payload.append(&Bytes::from_slice(
+            &env,
+            &chess_move.timestamp.to_le_bytes(),
+        ));
+        game.proof_of_game = env.crypto().sha256(&proof_payload).into();
+
         game.moves.push_back(chess_move);
         game.current_turn = if game.current_turn == 1 { 2 } else { 1 };
         game.last_move_at = env.ledger().sequence() as u64;
+        game.last_activity_ts = env.ledger().timestamp();
+        game.board_fen = new_board;
+
+        // #1551: a client-supplied status must never settle a game or move
+        // escrow. Results are settled only through the backend-signed
+        // `claim_win` / `claim_draw` paths; `game_status` is kept in the
+        // signature for client compatibility and ignored.
+        let _ = game_status;
+
+        // #1571: indexers and spectators can follow a game without polling.
+        env.events().publish(
+            (symbol_short!("move"), game_id),
+            (player.clone(), move_data.clone(), game.moves.len() - 1),
+        );
 
         games.set(game_id, game);
         env.storage().instance().set(&GAMES, &games);
@@ -753,16 +1107,10 @@ impl GameContract {
             return Err(ContractError::NotPlayer);
         }
 
-        // Verify backend admin signature for a draw to prevent unilateral draws
-        let admin_key_bytes: Bytes = env
-            .storage()
-            .instance()
-            .get(&ADMIN_KEY)
-            .expect("Not initialized");
+        Self::require_not_paused(&env)?;
 
-        let admin_pubkey: BytesN<32> = admin_key_bytes
-            .try_into()
-            .expect("Admin public key must be 32 bytes");
+        // Verify backend admin signature for a draw to prevent unilateral draws
+        let admin_pubkey = Self::admin_public_key(&env)?;
 
         let mut payload_bytes = Bytes::new(&env);
         let game_id_le: [u8; 8] = game_id.to_le_bytes();
@@ -775,8 +1123,22 @@ impl GameContract {
         env.crypto()
             .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
 
+        Self::non_reentrant_enter(&env)?;
+
         game.state = GameState::Drawn;
-        Self::process_draw_payout(&env, &game)?;
+        match Self::process_draw_payout(&env, &game) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
+
+        // Update player profiles (#521) – both players draw
+        Self::update_player_profile_after_game(&env, &game.player1, false, true);
+        if let Some(ref player2) = game.player2 {
+            Self::update_player_profile_after_game(&env, player2, false, true);
+        }
 
         games.set(game_id, game);
         env.storage().instance().set(&GAMES, &games);
@@ -787,6 +1149,7 @@ impl GameContract {
             (game_id, player),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -839,16 +1202,10 @@ impl GameContract {
             return Err(ContractError::NotPlayer);
         }
 
-        // Verify admin signature to confirm the win
-        let admin_key_bytes: Bytes = env
-            .storage()
-            .instance()
-            .get(&ADMIN_KEY)
-            .expect("Not initialized");
+        Self::require_not_paused(&env)?;
 
-        let admin_pubkey: BytesN<32> = admin_key_bytes
-            .try_into()
-            .expect("Admin public key must be 32 bytes");
+        // Verify admin signature to confirm the win
+        let admin_pubkey = Self::admin_public_key(&env)?;
 
         let mut payload_bytes = Bytes::new(&env);
         let game_id_le: [u8; 8] = game_id.to_le_bytes();
@@ -865,9 +1222,27 @@ impl GameContract {
         env.crypto()
             .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
 
+        Self::non_reentrant_enter(&env)?;
+
         game.winner = Some(winner.clone());
-        Self::process_payout(&env, &game, &winner)?;
+        match Self::process_payout(&env, &game, &winner) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
         game.state = GameState::Settled;
+
+        // Update player profiles (#521) – winner gets win, loser gets loss
+        Self::update_player_profile_after_game(&env, &winner, true, false);
+        if winner == game.player1 {
+            if let Some(ref player2) = game.player2 {
+                Self::update_player_profile_after_game(&env, player2, false, false);
+            }
+        } else {
+            Self::update_player_profile_after_game(&env, &game.player1, false, false);
+        }
 
         games.set(game_id, game);
         env.storage().instance().set(&GAMES, &games);
@@ -878,6 +1253,7 @@ impl GameContract {
             (game_id, winner),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -918,6 +1294,8 @@ impl GameContract {
 
         player.require_auth();
 
+        Self::non_reentrant_enter(&env)?;
+
         // Refund player1's staked wager
         let mut escrow: Map<Address, i128> = env
             .storage()
@@ -943,6 +1321,7 @@ impl GameContract {
             (game_id, player),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -984,6 +1363,8 @@ impl GameContract {
 
         player.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         let winner = if player == game.player1 {
             game.player2
                 .as_ref()
@@ -993,9 +1374,21 @@ impl GameContract {
             game.player1.clone()
         };
 
+        Self::non_reentrant_enter(&env)?;
+
         game.winner = Some(winner.clone());
-        Self::process_payout(&env, &game, &winner)?;
+        match Self::process_payout(&env, &game, &winner) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
         game.state = GameState::Settled;
+
+        // Update player profiles (#521) – winner gets win, forfeiter gets loss
+        Self::update_player_profile_after_game(&env, &winner, true, false);
+        Self::update_player_profile_after_game(&env, &player, false, false);
 
         games.set(game_id, game);
         env.storage().instance().set(&GAMES, &games);
@@ -1006,6 +1399,7 @@ impl GameContract {
             (game_id, player, winner),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -1050,7 +1444,15 @@ impl GameContract {
 
         winner.require_auth();
 
-        Self::process_payout(&env, &game, &winner)?;
+        Self::non_reentrant_enter(&env)?;
+
+        match Self::process_payout(&env, &game, &winner) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
         game.state = GameState::Settled;
 
         games.set(game_id, game);
@@ -1062,6 +1464,7 @@ impl GameContract {
             (game_id, winner),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -1111,6 +1514,8 @@ impl GameContract {
 
         game.player1.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         if winners.len() != percentages.len() {
             return Err(ContractError::MismatchedLengths);
         }
@@ -1139,6 +1544,8 @@ impl GameContract {
             total_pool = game.wager_amount * 2;
         }
 
+        Self::non_reentrant_enter(&env)?;
+
         // Deduct wagers first to prevent double-counting
         escrow.set(game.player1.clone(), player1_escrow - game.wager_amount);
         if let Some(ref player2) = game.player2 {
@@ -1147,8 +1554,11 @@ impl GameContract {
 
         let mut distributed: i128 = 0;
         for i in 0..winners.len() {
-            let winner = winners.get(i).unwrap();
-            let percentage = percentages.get(i).unwrap();
+            // Same defensive rationale as `payout_tournament_optimized`:
+            // the length check above makes this unreachable today, but a
+            // typed error is safer than a panic in a payout loop.
+            let winner = winners.get(i).ok_or(ContractError::MismatchedLengths)?;
+            let percentage = percentages.get(i).ok_or(ContractError::MismatchedLengths)?;
             total_percentage = total_percentage
                 .checked_add(percentage)
                 .ok_or(ContractError::InvalidPercentage)?;
@@ -1159,13 +1569,14 @@ impl GameContract {
         }
 
         if total_percentage != 100 {
+            Self::non_reentrant_exit(&env);
             return Err(ContractError::InvalidPercentage);
         }
 
         // Dust goes to first winner
         let remainder = total_pool - distributed;
         if remainder > 0 && !winners.is_empty() {
-            let first_winner = winners.get(0).unwrap();
+            let first_winner = winners.get(0).ok_or(ContractError::MismatchedLengths)?;
             let winner_escrow = escrow.get(first_winner.clone()).unwrap_or(0);
             escrow.set(first_winner.clone(), winner_escrow + remainder);
         }
@@ -1179,9 +1590,10 @@ impl GameContract {
         // Emit tournament payout event
         env.events().publish(
             (symbol_short!("game"), symbol_short!("payout_t")),
-            (game_id, winners.len() as u32),
+            (game_id, winners.len()),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -1350,19 +1762,19 @@ impl GameContract {
         treasury_address: Address,
     ) {
         if env.storage().instance().has(&CONTRACT_ADMIN) {
-            panic!("Already initialized");
+            panic_with_error!(&env, ContractError::AlreadyInitialized);
         }
 
         admin.require_auth();
 
         if admin_public_key.len() != 32 {
-            panic!("Admin public key must be 32 bytes");
+            panic_with_error!(&env, ContractError::InvalidConfig);
         }
         if treasury_amount < 0 {
-            panic!("Treasury amount must be non-negative");
+            panic_with_error!(&env, ContractError::InvalidAmount);
         }
         if fee_bips > 1000 {
-            panic!("Fee bips must be between 0 and 1000");
+            panic_with_error!(&env, ContractError::InvalidConfig);
         }
 
         env.storage().instance().set(&CONTRACT_ADMIN, &admin);
@@ -1398,10 +1810,10 @@ impl GameContract {
             .expect("Not initialized");
         current_admin.require_auth();
         if admin != current_admin {
-            panic!("Unauthorized admin address");
+            panic_with_error!(&env, ContractError::Unauthorized);
         }
         if new_limit <= 0 {
-            panic!("Max stake must be positive");
+            panic_with_error!(&env, ContractError::InvalidAmount);
         }
         env.storage().instance().set(&MAX_STAKE, &new_limit);
     }
@@ -1428,10 +1840,10 @@ impl GameContract {
             .expect("Not initialized");
         current_admin.require_auth();
         if admin != current_admin {
-            panic!("Unauthorized admin address");
+            panic_with_error!(&env, ContractError::Unauthorized);
         }
         if new_limit <= 0 {
-            panic!("Max prize pool must be positive");
+            panic_with_error!(&env, ContractError::InvalidAmount);
         }
         env.storage().instance().set(&MAX_PRIZE_POOL, &new_limit);
     }
@@ -1459,10 +1871,10 @@ impl GameContract {
         current_admin.require_auth();
 
         if admin != current_admin {
-            panic!("Unauthorized admin address");
+            panic_with_error!(&env, ContractError::Unauthorized);
         }
         if fee_bips > 1000 {
-            panic!("Fee bips must be between 0 and 1000");
+            panic_with_error!(&env, ContractError::InvalidConfig);
         }
 
         env.storage().instance().set(&FEE_BIPS, &fee_bips);
@@ -1485,13 +1897,89 @@ impl GameContract {
     /// - If `ADMIN_KEY` is not set (contract not initialised).
     pub fn upgrade_admin(env: Env, admin: Address) {
         if env.storage().instance().has(&CONTRACT_ADMIN) {
-            panic!("Admin already set");
+            panic_with_error!(&env, ContractError::AdminAlreadySet);
         }
         if !env.storage().instance().has(&ADMIN_KEY) {
-            panic!("Contract must be initialized first");
+            panic_with_error!(&env, ContractError::NotInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&CONTRACT_ADMIN, &admin);
+    }
+
+    /// Propose a new admin key with a 24-hour timelock.
+    /// Only the current admin (CONTRACT_ADMIN) can propose.
+    pub fn propose_new_admin_key(
+        env: Env,
+        admin: Address,
+        new_key: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&CONTRACT_ADMIN)
+            .ok_or(ContractError::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        if env.storage().instance().has(&PENDING_ADMIN_KEY) {
+            return Err(ContractError::AdminKeyAlreadyPending);
+        }
+
+        let current_seq = env.ledger().sequence();
+        env.storage().instance().set(&PENDING_ADMIN_KEY, &new_key);
+        env.storage()
+            .instance()
+            .set(&PENDING_ADMIN_TIMESTAMP, &current_seq);
+        env.storage()
+            .instance()
+            .set(&ADMIN_TIMELOCK, &(current_seq + ADMIN_TIMELOCK_DURATION));
+
+        env.events().publish(
+            (symbol_short!("adm_prop"),),
+            (admin, new_key.clone(), current_seq),
+        );
+
+        Ok(())
+    }
+
+    /// Accept a pending admin key proposal after the timelock expires.
+    /// Anyone can call this once the 24-hour window has elapsed.
+    pub fn accept_new_admin_key(env: Env) -> Result<(), ContractError> {
+        let proposed_key: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&PENDING_ADMIN_KEY)
+            .ok_or(ContractError::NoProposal)?;
+
+        let proposal_seq: u32 = env
+            .storage()
+            .instance()
+            .get(&PENDING_ADMIN_TIMESTAMP)
+            .ok_or(ContractError::NoProposal)?;
+
+        let current_seq = env.ledger().sequence();
+        let lock_duration: u32 = env
+            .storage()
+            .instance()
+            .get(&ADMIN_TIMELOCK)
+            .unwrap_or(ADMIN_TIMELOCK_DURATION);
+
+        if current_seq < proposal_seq + lock_duration {
+            // Reuses EscrowStillLocked's "still time-locked" semantics —
+            // this admin-key rotation timelock is conceptually identical.
+            return Err(ContractError::EscrowStillLocked);
+        }
+
+        env.storage().instance().set(&ADMIN_KEY, &proposed_key);
+        env.storage().instance().remove(&PENDING_ADMIN_KEY);
+        env.storage().instance().remove(&PENDING_ADMIN_TIMESTAMP);
+        env.storage().instance().remove(&ADMIN_TIMELOCK);
+
+        env.events()
+            .publish((symbol_short!("adm_acpt"),), (proposed_key,));
+
+        Ok(())
     }
 
     // ── #199 – claim_puzzle_reward ────────────────────────────────────────────
@@ -1519,7 +2007,7 @@ impl GameContract {
     /// # Parameters
     /// - `recipient`      — Address to credit; must be the one encoded in the signature.
     /// - `reward_amount`  — Token amount to award; must be > 0 and ≤ `i64::MAX`.
-    /// - `nonce`          — Unique per-claim `u64` nonce; prevents replay attacks.
+    /// - `nonce`          — Recipient's next sequential nonce; prevents replay attacks.
     /// - `signature`      — 64-byte ED25519 signature from the backend service.
     ///
     /// # Returns
@@ -1527,7 +2015,7 @@ impl GameContract {
     ///
     /// # Errors
     /// - [`ContractError::InvalidAmount`]  — `reward_amount ≤ 0` or `> i64::MAX`.
-    /// - [`ContractError::Unauthorized`]   — `nonce` has already been used.
+    /// - [`ContractError::Unauthorized`]   — `nonce` is not the recipient's next sequential nonce.
     ///
     /// # Panics
     /// - If the ED25519 signature is invalid.
@@ -1548,25 +2036,14 @@ impl GameContract {
             return Err(ContractError::InvalidAmount);
         }
 
-        // 1. Load admin ED25519 public key
-        let admin_key_bytes: Bytes = env
-            .storage()
-            .instance()
-            .get(&ADMIN_KEY)
-            .expect("Not initialized");
+        Self::require_not_paused(&env)?;
 
-        let admin_pubkey: BytesN<32> = admin_key_bytes
-            .try_into()
-            .expect("Admin public key must be 32 bytes");
+        // 1. Load admin ED25519 public key
+        let admin_pubkey = Self::admin_public_key(&env)?;
 
         // 2. Replay protection – check nonce before any state mutation
-        let mut nonces: Map<u64, bool> = env
-            .storage()
-            .instance()
-            .get(&USED_NONCE)
-            .unwrap_or(Map::new(&env));
-
-        if nonces.get(nonce).unwrap_or(false) {
+        let expected_nonce = Self::next_puzzle_nonce(&env, &recipient);
+        if nonce != expected_nonce {
             return Err(ContractError::Unauthorized);
         }
 
@@ -1596,14 +2073,16 @@ impl GameContract {
         env.crypto()
             .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
 
-        // 4. Mark nonce as used (state-before-interaction pattern)
-        nonces.set(nonce, true);
-        env.storage().instance().set(&USED_NONCE, &nonces);
+        Self::non_reentrant_enter(&env)?;
+
+        // 4. Advance the recipient's nonce (state-before-interaction pattern)
+        Self::store_puzzle_nonce(&env, &recipient, nonce + 1);
 
         // 5. Deduct from Treasury
         let treasury: i128 = env.storage().instance().get(&TREASURY).unwrap_or(0);
         if treasury < reward_amount {
-            panic!("Insufficient treasury");
+            Self::non_reentrant_exit(&env);
+            return Err(ContractError::InsufficientTreasury);
         }
         env.storage()
             .instance()
@@ -1624,6 +2103,7 @@ impl GameContract {
         env.events()
             .publish((symbol_short!("pzl_rwd"), recipient.clone()), reward_amount);
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -1631,19 +2111,15 @@ impl GameContract {
     //
     // Batches multiple puzzle-reward proofs into a single transaction so a
     // player redeeming several puzzle rewards pays one base fee instead of
-    // one per claim, AND one resource-fee-bearing read/write of the
-    // nonce/balance/treasury storage entries instead of N. `claim_puzzle_reward`
-    // reads and rewrites the *entire* USED_NONCE and BALANCES maps on every
-    // call (Soroban (de)serializes a Map storage entry in full on get/set),
-    // so that cost otherwise scales linearly with batch size; here it's paid
-    // once for the whole batch. Each `Proof` is still validated exactly like
-    // a call to `claim_puzzle_reward` (same signature scheme, same replay
-    // protection) — signature verification itself is inherently per-proof
+    // one per claim, AND one storage read/write per recipient for the sequential
+    // nonce counter instead of one per proof. Each `Proof` is still validated
+    // exactly like a call to `claim_puzzle_reward` (same signature scheme, same
+    // replay protection) — signature verification itself is inherently per-proof
     // and cannot be batched.
     //
-    // Atomicity: proofs are applied in order against in-memory copies of the
-    // nonce/balance/treasury maps, which are only written back to storage
-    // once the whole batch has validated successfully. If any proof is
+    // Atomicity: proofs are applied in order against in-memory nonce counters
+    // and balance/treasury state, which are only written back to storage once
+    // the whole batch has validated successfully. If any proof is
     // invalid (bad amount, reused nonce — including duplicates within the
     // same batch — or bad signature), the function returns/panics before the
     // storage writes happen, and Soroban rolls back the entire invocation, so
@@ -1660,8 +2136,8 @@ impl GameContract {
     /// Claim multiple puzzle rewards in a single transaction.
     ///
     /// More gas-efficient than calling [`claim_puzzle_reward`] repeatedly because
-    /// the nonce, balance, and treasury storage maps are read and written only
-    /// once for the whole batch. Each [`Proof`] is validated with the same
+    /// each recipient's nonce counter is written only once and the balance and
+    /// treasury maps are read and written once for the whole batch. Each [`Proof`] is validated with the same
     /// signature scheme and replay-protection rules as the single-claim variant.
     ///
     /// **Atomicity:** all proofs are applied to in-memory state first; storage
@@ -1681,7 +2157,7 @@ impl GameContract {
     /// - [`ContractError::EmptyBatch`]    — `proofs` is empty.
     /// - [`ContractError::BatchTooLarge`] — `proofs.len() > MAX_BATCH_SIZE`.
     /// - [`ContractError::InvalidAmount`] — Any proof has `reward_amount ≤ 0` or `> i64::MAX`.
-    /// - [`ContractError::Unauthorized`]  — Any nonce is already used or duplicated within the batch.
+    /// - [`ContractError::Unauthorized`]  — Any nonce is not the recipient's next sequential nonce.
     ///
     /// # Panics
     /// - If any ED25519 signature is invalid.
@@ -1700,21 +2176,9 @@ impl GameContract {
         }
 
         // 1. Load admin ED25519 public key (shared across all proofs)
-        let admin_key_bytes: Bytes = env
-            .storage()
-            .instance()
-            .get(&ADMIN_KEY)
-            .expect("Not initialized");
+        let admin_pubkey = Self::admin_public_key(&env)?;
 
-        let admin_pubkey: BytesN<32> = admin_key_bytes
-            .try_into()
-            .expect("Admin public key must be 32 bytes");
-
-        let mut nonces: Map<u64, bool> = env
-            .storage()
-            .instance()
-            .get(&USED_NONCE)
-            .unwrap_or(Map::new(&env));
+        let mut next_nonces: Map<Address, u64> = Map::new(&env);
 
         let mut balances: Map<Address, i128> = env
             .storage()
@@ -1726,6 +2190,8 @@ impl GameContract {
 
         let mut total_claimed: i128 = 0;
 
+        Self::non_reentrant_enter(&env)?;
+
         for proof in proofs.iter() {
             let Proof {
                 recipient,
@@ -1735,12 +2201,17 @@ impl GameContract {
             } = proof;
 
             if reward_amount <= 0 || reward_amount > i64::MAX as i128 {
+                Self::non_reentrant_exit(&env);
                 return Err(ContractError::InvalidAmount);
             }
 
             // Replay protection — also rejects duplicate nonces within the
-            // same batch, since `nonces` is updated as we go.
-            if nonces.get(nonce).unwrap_or(false) {
+            // same batch, since `next_nonces` is updated as we go.
+            let expected_nonce = next_nonces
+                .get(recipient.clone())
+                .unwrap_or_else(|| Self::next_puzzle_nonce(&env, &recipient));
+            if nonce != expected_nonce {
+                Self::non_reentrant_exit(&env);
                 return Err(ContractError::Unauthorized);
             }
 
@@ -1766,11 +2237,11 @@ impl GameContract {
                 .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
 
             if treasury < reward_amount {
-                panic!("Insufficient treasury");
+                return Err(ContractError::InsufficientTreasury);
             }
             treasury -= reward_amount;
 
-            nonces.set(nonce, true);
+            next_nonces.set(recipient.clone(), nonce + 1);
 
             let prev_balance = balances.get(recipient.clone()).unwrap_or(0);
             balances.set(recipient.clone(), prev_balance + reward_amount);
@@ -1782,13 +2253,16 @@ impl GameContract {
         }
 
         // Commit all state changes atomically, once every proof has passed.
-        env.storage().instance().set(&USED_NONCE, &nonces);
+        for (recipient, next_nonce) in next_nonces.iter() {
+            Self::store_puzzle_nonce(&env, &recipient, next_nonce);
+        }
         env.storage().instance().set(&BALANCES, &balances);
         env.storage().instance().set(&TREASURY, &treasury);
 
         env.events()
             .publish((symbol_short!("pzlbatch"),), (proofs.len(), total_claimed));
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -1841,10 +2315,10 @@ impl GameContract {
         current_admin.require_auth();
 
         if admin != current_admin {
-            panic!("Unauthorized admin address");
+            panic_with_error!(&env, ContractError::Unauthorized);
         }
         if dispute_fee < 0 {
-            panic!("Dispute fee must be non-negative");
+            panic_with_error!(&env, ContractError::InvalidAmount);
         }
 
         env.storage().instance().set(&ARBITRATOR, &arbitrator);
@@ -1875,10 +2349,10 @@ impl GameContract {
         current_admin.require_auth();
 
         if admin != current_admin {
-            panic!("Unauthorized admin address");
+            panic_with_error!(&env, ContractError::Unauthorized);
         }
         if duration == 0 {
-            panic!("Timeout duration must be greater than 0");
+            panic_with_error!(&env, ContractError::InvalidConfig);
         }
 
         env.storage().instance().set(&TIMEOUT_DURATION, &duration);
@@ -1943,12 +2417,15 @@ impl GameContract {
 
         filer.require_auth();
 
+        Self::non_reentrant_enter(&env)?;
+
         let dispute_fee: i128 = env.storage().instance().get(&DISPUTE_FEE).unwrap_or(0);
         if dispute_fee > 0 {
             let token_client = Self::token_client(&env);
             let contract_address = env.current_contract_address();
 
             if token_client.balance(&filer) < dispute_fee {
+                Self::non_reentrant_exit(&env);
                 return Err(ContractError::InsufficientDisputeFee);
             }
 
@@ -1985,6 +2462,7 @@ impl GameContract {
             (dispute_counter, filer),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(dispute_counter)
     }
 
@@ -2035,6 +2513,8 @@ impl GameContract {
 
         claimant.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         let waiting_player = if game.current_turn == 1 {
             game.player2
                 .as_ref()
@@ -2061,9 +2541,27 @@ impl GameContract {
             return Err(ContractError::TimeoutNotReached);
         }
 
+        Self::non_reentrant_enter(&env)?;
+
         game.winner = Some(claimant.clone());
-        Self::process_payout(&env, &game, &claimant)?;
+        match Self::process_payout(&env, &game, &claimant) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
         game.state = GameState::Settled;
+
+        // Update player profiles (#521) – timeout winner gets win, opponent gets loss
+        Self::update_player_profile_after_game(&env, &claimant, true, false);
+        if claimant == game.player1 {
+            if let Some(ref player2) = game.player2 {
+                Self::update_player_profile_after_game(&env, player2, false, false);
+            }
+        } else {
+            Self::update_player_profile_after_game(&env, &game.player1, false, false);
+        }
 
         games.set(game_id, game);
         env.storage().instance().set(&GAMES, &games);
@@ -2073,6 +2571,7 @@ impl GameContract {
             (claimant, timeout_duration),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -2105,6 +2604,256 @@ impl GameContract {
         }
 
         Some(timeout_duration - elapsed)
+    }
+
+    // ── Time-locked wager auto-forfeit (SC-50) ──────────────────────────────
+    //
+    // `claim_timeout_win` above is ledger-*sequence*-based. This is a parallel
+    // mechanism that uses `env.ledger().timestamp()` (real Unix time) for
+    // strict wall-clock deadline validation, and adds an explicit grace
+    // buffer on top of the base deadline to absorb a temporary backend
+    // outage before the trustless, signature-free forfeit path opens up.
+    // Storage footprint is minimal: two extra instance-storage u64 scalars
+    // (`MOVE_DEADLINE_SECS`, `TIMEOUT_BUFFER_SECS`) and one extra `u64`
+    // field on `Game` (`last_activity_ts`) — no new maps, no per-claim
+    // bookkeeping. Payout reuses the existing `process_payout` fee/escrow
+    // logic verbatim.
+
+    /// Configure the timestamp-based match deadline and grace buffer used by
+    /// [`claim_timeout_victory`] (admin only).
+    ///
+    /// # Parameters
+    /// - `admin`          — Must match `CONTRACT_ADMIN`; must authorise the call.
+    /// - `deadline_secs`  — Seconds a player has to respond to their opponent's
+    ///                      last move before the opponent may force a timeout
+    ///                      victory. Must be > 0.
+    /// - `buffer_secs`    — Additional grace seconds layered on top of
+    ///                      `deadline_secs` — e.g. to cover a brief backend
+    ///                      outage that would otherwise have arbitrated the
+    ///                      game via `claim_win`/`claim_draw`. May be `0` to
+    ///                      disable the extra grace window.
+    ///
+    /// # Errors
+    /// - [`ContractError::NotInitialized`] — Contract has not been initialized.
+    /// - [`ContractError::Unauthorized`]   — `admin` does not match the stored admin.
+    /// - [`ContractError::InvalidConfig`]  — `deadline_secs == 0`.
+    pub fn configure_timeout_deadline(
+        env: Env,
+        admin: Address,
+        deadline_secs: u64,
+        buffer_secs: u64,
+    ) -> Result<(), ContractError> {
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&CONTRACT_ADMIN)
+            .ok_or(ContractError::NotInitialized)?;
+        current_admin.require_auth();
+
+        if admin != current_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        if deadline_secs == 0 {
+            return Err(ContractError::InvalidConfig);
+        }
+
+        env.storage()
+            .instance()
+            .set(&MOVE_DEADLINE_SECS, &deadline_secs);
+        env.storage()
+            .instance()
+            .set(&TIMEOUT_BUFFER_SECS, &buffer_secs);
+
+        Ok(())
+    }
+
+    /// Claim victory when the opponent has failed to respond within the
+    /// configured deadline **plus** grace buffer (SC-50).
+    ///
+    /// This is the strict, ledger-*timestamp*-based sibling of
+    /// [`claim_timeout_win`]. It exists so that a player who is still
+    /// actively engaged cannot be held hostage by an opponent who realizes
+    /// they're losing and simply goes offline instead of resigning: once
+    /// `env.ledger().timestamp() - game.last_activity_ts >= deadline_secs +
+    /// buffer_secs`, the waiting player may settle the game and receive the
+    /// full escrowed wager **immediately — no backend signature required**.
+    ///
+    /// The `buffer_secs` grace period specifically covers a **temporary
+    /// backend/server outage**: even if the off-chain service that would
+    /// normally arbitrate a `claim_win`/`claim_draw` is briefly down, a
+    /// forced forfeit only becomes claimable after `deadline_secs` has
+    /// *also* elapsed on top of that, giving the server a fair window to
+    /// recover before the trustless on-chain path opens up. A claim
+    /// attempted after `deadline_secs` alone but before the buffer has also
+    /// elapsed is rejected with [`ContractError::TimeoutNotReached`] — this
+    /// is the "premature victory claim" the strict timestamp check guards
+    /// against.
+    ///
+    /// Only the player who is *not* on the clock (the one waiting on their
+    /// opponent) may call this — the player whose turn it is can always
+    /// resolve the game by simply moving, so they may never claim a timeout
+    /// against themselves. If both players go silent forever, neither loses
+    /// anything and neither can be forced to claim: the wager stays safely
+    /// escrowed until the rightful (waiting) player chooses to call this —
+    /// there is no way for a third party, or the at-fault player, to drain
+    /// the funds.
+    ///
+    /// # Parameters
+    /// - `game_id`   — ID of a game in `InProgress` state.
+    /// - `claimant`  — The player who is waiting for the opponent's move;
+    ///                 must authorise the call.
+    ///
+    /// # Returns
+    /// `Ok(())` on success; the game is marked `Settled` and the full net
+    /// prize pool is transferred to `claimant` immediately. Because the
+    /// game leaves `InProgress` state, a second timeout (or any other)
+    /// claim against the same game is no longer possible.
+    ///
+    /// # Errors
+    /// - [`ContractError::GameNotFound`]           — `game_id` does not exist.
+    /// - [`ContractError::GameNotInProgress`]      — Game is not `InProgress`
+    ///   (already settled/drawn/etc. — also what prevents a double claim).
+    /// - [`ContractError::NotPlayer`]               — `claimant` is not a participant.
+    /// - [`ContractError::InvalidTimeoutClaimant`]  — `claimant` is the player
+    ///   whose turn it currently is, not the waiting player.
+    /// - [`ContractError::TimeoutNotConfigured`]    — [`configure_timeout_deadline`]
+    ///   has not been called.
+    /// - [`ContractError::TimeoutNotReached`]       — `deadline_secs + buffer_secs`
+    ///   has not yet elapsed since the last move/join.
+    /// - [`ContractError::GameFull`]                — Game has no `player2`
+    ///   (should not occur for an `InProgress` game).
+    ///
+    /// # Events
+    /// Emits `("timeout", "victory") → (game_id, claimant)`.
+    pub fn claim_timeout_victory(
+        env: Env,
+        game_id: u64,
+        claimant: Address,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        let mut games: Map<u64, Game> = env
+            .storage()
+            .instance()
+            .get(&GAMES)
+            .ok_or(ContractError::GameNotFound)?;
+
+        let mut game = games.get(game_id).ok_or(ContractError::GameNotFound)?;
+
+        if game.state != GameState::InProgress {
+            return Err(ContractError::GameNotInProgress);
+        }
+        if claimant != game.player1 && Some(claimant.clone()) != game.player2 {
+            return Err(ContractError::NotPlayer);
+        }
+
+        claimant.require_auth();
+
+        Self::require_not_paused(&env)?;
+
+        // Only the waiting player (not on the clock) may force a timeout
+        // victory — the player whose turn it is can always resolve this by
+        // simply moving.
+        let waiting_player = if game.current_turn == 1 {
+            game.player2
+                .as_ref()
+                .ok_or(ContractError::GameFull)?
+                .clone()
+        } else {
+            game.player1.clone()
+        };
+
+        if claimant != waiting_player {
+            return Err(ContractError::InvalidTimeoutClaimant);
+        }
+
+        let deadline_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&MOVE_DEADLINE_SECS)
+            .ok_or(ContractError::TimeoutNotConfigured)?;
+        let buffer_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&TIMEOUT_BUFFER_SECS)
+            .unwrap_or(0);
+
+        // Strict ledger-*timestamp* validation (real Unix time), not ledger
+        // sequence, so the deadline can't drift with block-production speed.
+        let now = env.ledger().timestamp();
+        let elapsed = now.saturating_sub(game.last_activity_ts);
+        let required = deadline_secs.saturating_add(buffer_secs);
+
+        if elapsed < required {
+            return Err(ContractError::TimeoutNotReached);
+        }
+
+        Self::non_reentrant_enter(&env)?;
+
+        game.winner = Some(claimant.clone());
+        match Self::process_payout(&env, &game, &claimant) {
+            Ok(()) => {}
+            Err(e) => {
+                Self::non_reentrant_exit(&env);
+                return Err(e);
+            }
+        }
+        game.state = GameState::Settled;
+
+        // Update player profiles – a timeout victory counts like any other win.
+        Self::update_player_profile_after_game(&env, &claimant, true, false);
+        if claimant == game.player1 {
+            if let Some(ref player2) = game.player2 {
+                Self::update_player_profile_after_game(&env, player2, false, false);
+            }
+        } else {
+            Self::update_player_profile_after_game(&env, &game.player1, false, false);
+        }
+
+        games.set(game_id, game);
+        env.storage().instance().set(&GAMES, &games);
+
+        env.events().publish(
+            (symbol_short!("timeout"), symbol_short!("victory")),
+            (game_id, claimant),
+        );
+
+        Self::non_reentrant_exit(&env);
+        Ok(())
+    }
+
+    /// Query the seconds remaining before [`claim_timeout_victory`] becomes
+    /// claimable by the player currently waiting on their opponent's move.
+    ///
+    /// Returns `None` if the game doesn't exist, isn't `InProgress`, or no
+    /// deadline has been configured. Returns `Some(0)` once the deadline +
+    /// buffer has already elapsed (a timeout victory is claimable now).
+    ///
+    /// # Parameters
+    /// - `game_id` — ID of the game to query.
+    pub fn get_timeout_victory_remaining(env: Env, game_id: u64) -> Option<u64> {
+        let games: Map<u64, Game> = env.storage().instance().get(&GAMES)?;
+        let game = games.get(game_id)?;
+
+        if game.state != GameState::InProgress {
+            return None;
+        }
+
+        let deadline_secs: u64 = env.storage().instance().get(&MOVE_DEADLINE_SECS)?;
+        let buffer_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&TIMEOUT_BUFFER_SECS)
+            .unwrap_or(0);
+
+        let now = env.ledger().timestamp();
+        let elapsed = now.saturating_sub(game.last_activity_ts);
+        let required = deadline_secs.saturating_add(buffer_secs);
+
+        if elapsed >= required {
+            return Some(0);
+        }
+
+        Some(required - elapsed)
     }
 
     /// Resolve a pending dispute and settle the underlying game (arbitrator only).
@@ -2152,6 +2901,8 @@ impl GameContract {
         }
         arbitrator.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         let mut disputes: Map<u64, Dispute> = env
             .storage()
             .instance()
@@ -2174,24 +2925,52 @@ impl GameContract {
             .get(dispute.game_id)
             .ok_or(ContractError::GameNotFound)?;
 
+        // The underlying game may have been separately settled (e.g. via
+        // `forfeit`) while this dispute was still `Pending` — guard against
+        // double-processing its escrow/payout.
         if game.state != GameState::InProgress {
             return Err(ContractError::GameAlreadyCompleted);
         }
 
+        Self::non_reentrant_enter(&env)?;
+
         match winner {
             Some(ref winner_addr) => {
                 if *winner_addr != game.player1 && Some(winner_addr.clone()) != game.player2 {
+                    Self::non_reentrant_exit(&env);
                     return Err(ContractError::NotPlayer);
                 }
                 game.state = GameState::Completed;
                 game.winner = Some(winner_addr.clone());
-                Self::process_payout(&env, &game, winner_addr)?;
+                match Self::process_payout(&env, &game, winner_addr) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        Self::non_reentrant_exit(&env);
+                        return Err(e);
+                    }
+                }
                 game.state = GameState::Settled;
+
+                // Update player profiles (#521) – winner gets win
+                Self::update_player_profile_after_game(&env, winner_addr, true, false);
+                if *winner_addr == game.player1 {
+                    if let Some(ref player2) = game.player2 {
+                        Self::update_player_profile_after_game(&env, player2, false, false);
+                    }
+                } else {
+                    Self::update_player_profile_after_game(&env, &game.player1, false, false);
+                }
             }
             None => {
                 game.state = GameState::Drawn;
                 game.winner = None;
-                Self::process_draw_payout(&env, &game)?;
+                match Self::process_draw_payout(&env, &game) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        Self::non_reentrant_exit(&env);
+                        return Err(e);
+                    }
+                }
             }
         }
 
@@ -2208,6 +2987,7 @@ impl GameContract {
             (dispute_id, winner),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -2251,6 +3031,8 @@ impl GameContract {
         }
         arbitrator.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         // Get dispute
         let mut disputes: Map<u64, Dispute> = env
             .storage()
@@ -2266,6 +3048,8 @@ impl GameContract {
         if dispute.status != DisputeStatus::Pending {
             return Err(ContractError::GameAlreadyCompleted);
         }
+
+        Self::non_reentrant_enter(&env)?;
 
         // Update dispute status
         dispute.status = DisputeStatus::Rejected;
@@ -2288,6 +3072,7 @@ impl GameContract {
             (dispute_id, filer),
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -2424,14 +3209,7 @@ impl GameContract {
         }
 
         // 2. Load admin ED25519 public key (same key used for puzzle rewards)
-        let admin_key_bytes: Bytes = env
-            .storage()
-            .instance()
-            .get(&ADMIN_KEY)
-            .expect("Not initialized");
-        let admin_pubkey: BytesN<32> = admin_key_bytes
-            .try_into()
-            .expect("Admin public key must be 32 bytes");
+        let admin_pubkey = Self::admin_public_key(&env)?;
 
         // 3. Build canonical payload: address_bytes || nonce_bytes || expiry_le8
         let mut payload = Bytes::new(&env);
@@ -2780,6 +3558,166 @@ impl GameContract {
         approvals.len()
     }
 
+    // ── Player Profile Management (#521) ──────────────────────────────────────
+    //
+    // Player profiles are stored in PERSISTENT storage to ensure long-term
+    // availability and survive contract upgrades. This is critical for maintaining
+    // rankings, statistics, and player history on-chain.
+    //
+    // Profiles are created on-demand when a player first plays a game.
+    // After each game, the profile is updated with results (win/loss/draw).
+
+    /// Initialize a new player profile in persistent storage.
+    ///
+    /// If the profile already exists, returns the existing profile.
+    /// Profiles are created with initial stats: 0 games, 0 wins/losses/draws,
+    /// starting rating of 1200 (standard chess rating).
+    fn initialize_player_profile(env: &Env, player: &Address) -> PlayerRating {
+        let mut profiles: Map<Address, PlayerRating> = env
+            .storage()
+            .persistent()
+            .get(&PLAYER_PROFILES)
+            .unwrap_or(Map::new(env));
+
+        // Return existing profile if it exists
+        if let Some(profile) = profiles.get(player.clone()) {
+            return profile;
+        }
+
+        // Create new profile with standard starting rating (1200 in chess)
+        let new_profile = PlayerRating {
+            address: player.clone(),
+            rating: 1200,
+            games_played: 0,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+            highest_rating: 1200,
+            last_updated: env.ledger().sequence() as u64,
+        };
+
+        profiles.set(player.clone(), new_profile.clone());
+        env.storage().persistent().set(&PLAYER_PROFILES, &profiles);
+
+        new_profile
+    }
+
+    /// Retrieve a player profile from persistent storage.
+    ///
+    /// Returns None if player has no profile yet.
+    pub fn get_player_profile(env: Env, player: Address) -> Option<PlayerRating> {
+        let profiles: Map<Address, PlayerRating> = env
+            .storage()
+            .persistent()
+            .get(&PLAYER_PROFILES)
+            .unwrap_or(Map::new(&env));
+
+        profiles.get(player)
+    }
+
+    /// Update player profile after game settlement.
+    ///
+    /// This function updates the player's statistics based on game outcome.
+    /// It implements a simple ELO-like rating system:
+    /// - Win: +32 rating points
+    /// - Loss: -16 rating points  
+    /// - Draw: +8 rating points
+    ///
+    /// The highest_rating is tracked to show peak achievement.
+    ///
+    /// This function ensures efficient resource usage by:
+    /// - Single persistent storage read/write per player
+    /// - Minimal computation (no complex ELO calculations)
+    /// - No redundant state updates
+    fn update_player_profile_after_game(env: &Env, player: &Address, is_win: bool, is_draw: bool) {
+        let mut profiles: Map<Address, PlayerRating> = env
+            .storage()
+            .persistent()
+            .get(&PLAYER_PROFILES)
+            .unwrap_or(Map::new(env));
+
+        let mut profile = Self::initialize_player_profile(env, player);
+
+        // Update game statistics
+        profile.games_played += 1;
+
+        // Calculate rating delta and update statistics
+        let rating_delta = if is_draw {
+            profile.draws += 1;
+            8 // Draw: +8 rating
+        } else if is_win {
+            profile.wins += 1;
+            32 // Win: +32 rating
+        } else {
+            profile.losses += 1;
+            -16 // Loss: -16 rating
+        };
+
+        // Update rating (ensure it doesn't go below 0)
+        profile.rating = (profile.rating + rating_delta).max(0);
+
+        // Track highest rating
+        if profile.rating > profile.highest_rating {
+            profile.highest_rating = profile.rating;
+        }
+
+        // Update last modified timestamp
+        profile.last_updated = env.ledger().sequence() as u64;
+
+        profiles.set(player.clone(), profile);
+        env.storage().persistent().set(&PLAYER_PROFILES, &profiles);
+    }
+
+    /// Manually set a player's rating (admin only).
+    ///
+    /// This is useful for:
+    /// - Correcting erroneous ratings
+    /// - Resetting new accounts
+    /// - Administrative corrections
+    pub fn set_player_rating(
+        env: Env,
+        admin: Address,
+        player: Address,
+        new_rating: i32,
+    ) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&CONTRACT_ADMIN)
+            .expect("Not initialized");
+        current_admin.require_auth();
+
+        if admin != current_admin {
+            return Err(ContractError::Unauthorized);
+        }
+
+        if new_rating < 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mut profiles: Map<Address, PlayerRating> = env
+            .storage()
+            .persistent()
+            .get(&PLAYER_PROFILES)
+            .unwrap_or(Map::new(&env));
+
+        let mut profile = Self::initialize_player_profile(&env, &player);
+        profile.rating = new_rating;
+
+        // Update highest rating if new rating is higher
+        if new_rating > profile.highest_rating {
+            profile.highest_rating = new_rating;
+        }
+
+        profile.last_updated = env.ledger().sequence() as u64;
+
+        profiles.set(player, profile);
+        env.storage().persistent().set(&PLAYER_PROFILES, &profiles);
+
+        Ok(())
+    }
+
     // ── SEP-40 Oracle Clock Sync (#533) ───────────────────────────────────────
     //
     // SEP-40 defines a standard oracle interface on Stellar/Soroban.
@@ -2891,16 +3829,38 @@ impl GameContract {
             .get(&CONTRACT_ADMIN)
             .expect("Not initialized");
         current_admin.require_auth();
+
         if admin != current_admin {
             return Err(ContractError::Unauthorized);
         }
+
         if duration == 0 {
-            panic!("Timelock duration must be greater than 0");
+            return Err(ContractError::InvalidAmount);
         }
+
         env.storage()
             .instance()
             .set(&TOURNAMENT_TIMELOCK, &duration);
         Ok(())
+    }
+
+    /// Get all player profiles (paginated for efficiency).
+    ///
+    /// Returns up to `limit` profiles starting from the given offset.
+    /// This is useful for leaderboards and statistics queries.
+    pub fn get_player_profiles_paginated(env: Env, offset: u32, limit: u32) -> Vec<PlayerRating> {
+        let profiles: Map<Address, PlayerRating> = env
+            .storage()
+            .persistent()
+            .get(&PLAYER_PROFILES)
+            .unwrap_or(Map::new(&env));
+
+        let mut result: Vec<PlayerRating> = Vec::new(&env);
+        for (_, profile) in profiles.iter().skip(offset as usize).take(limit as usize) {
+            result.push_back(profile);
+        }
+
+        result
     }
 
     /// Create a time-locked escrow for a completed tournament game.
@@ -2933,18 +3893,34 @@ impl GameContract {
 
         let game = games.get(game_id).ok_or(ContractError::GameNotFound)?;
 
-        if game.state != GameState::Completed {
-            return Err(ContractError::GameNotInProgress);
+        // SC-02: Reject if already escrowed, settled, or not in Completed state
+        match game.state {
+            GameState::Completed => {} // OK to proceed
+            GameState::Escrowed => return Err(ContractError::GameAlreadyCompleted),
+            GameState::Settled => return Err(ContractError::AlreadySettled),
+            _ => return Err(ContractError::GameNotInProgress),
         }
 
         // Prevent a player from creating a tournament escrow against themselves (#933)
-        if let Some(ref player2) = game.player2 {
-            if game.player1 == *player2 {
-                return Err(ContractError::AlreadyJoined);
-            }
+        if let Some(ref player2) = game.player2
+            && game.player1 == *player2
+        {
+            return Err(ContractError::AlreadyJoined);
         }
 
         game.player1.require_auth();
+
+        // Check active escrow cap for this player
+        let mut player_counts: Map<Address, u32> = env
+            .storage()
+            .instance()
+            .get(&PLAYER_ACTIVE_ESCROWS)
+            .unwrap_or(Map::new(&env));
+
+        let current_count = player_counts.get(game.player1.clone()).unwrap_or(0);
+        if current_count >= MAX_ACTIVE_ESCROWS {
+            return Err(ContractError::MaxActiveEscrowsExceeded);
+        }
 
         let duration: u64 = env
             .storage()
@@ -2969,6 +3945,7 @@ impl GameContract {
         let escrow = TournamentEscrow {
             escrow_id,
             game_id,
+            player: game.player1.clone(),
             total_amount,
             locked_until,
             released: false,
@@ -2976,6 +3953,12 @@ impl GameContract {
 
         escrows.set(escrow_id, escrow);
         env.storage().instance().set(&TOURNAMENT_ESCROWS, &escrows);
+
+        // Increment player's active escrow count
+        player_counts.set(game.player1.clone(), current_count + 1);
+        env.storage()
+            .instance()
+            .set(&PLAYER_ACTIVE_ESCROWS, &player_counts);
 
         env.events().publish(
             (symbol_short!("tl_escrow"), symbol_short!("created")),
@@ -3053,8 +4036,9 @@ impl GameContract {
 
         let mut total_pct: u32 = 0;
         for i in 0..percentages.len() {
+            let pct = percentages.get(i).ok_or(ContractError::MismatchedLengths)?;
             total_pct = total_pct
-                .checked_add(percentages.get(i).unwrap())
+                .checked_add(pct)
                 .ok_or(ContractError::InvalidPercentage)?;
             if total_pct > 100 {
                 return Err(ContractError::InvalidPercentage);
@@ -3064,14 +4048,19 @@ impl GameContract {
             return Err(ContractError::InvalidPercentage);
         }
 
+        Self::non_reentrant_enter(&env)?;
+
         let token_client = Self::token_client(&env);
         let contract_address = env.current_contract_address();
         let total = escrow.total_amount;
         let mut distributed: i128 = 0;
 
         for i in 0..winners.len() {
-            let winner = winners.get(i).unwrap();
-            let pct = percentages.get(i).unwrap();
+            // `winners.len() == percentages.len()` was already checked
+            // above; a typed error here is defense-in-depth, not a
+            // currently-reachable path.
+            let winner = winners.get(i).ok_or(ContractError::MismatchedLengths)?;
+            let pct = percentages.get(i).ok_or(ContractError::MismatchedLengths)?;
             let amount = (total * pct as i128) / 100;
             distributed += amount;
             token_client.transfer(&contract_address, &winner, &amount);
@@ -3080,20 +4069,36 @@ impl GameContract {
         // Dust goes to first winner
         let remainder = total - distributed;
         if remainder > 0 && !winners.is_empty() {
-            let first_winner = winners.get(0).unwrap();
+            let first_winner = winners.get(0).ok_or(ContractError::MismatchedLengths)?;
             token_client.transfer(&contract_address, &first_winner, &remainder);
         }
 
+        let escrow_player = escrow.player.clone();
         let mut released_escrow = escrow;
         released_escrow.released = true;
         escrows.set(escrow_id, released_escrow);
         env.storage().instance().set(&TOURNAMENT_ESCROWS, &escrows);
+
+        // Decrement player's active escrow count
+        let mut player_counts: Map<Address, u32> = env
+            .storage()
+            .instance()
+            .get(&PLAYER_ACTIVE_ESCROWS)
+            .unwrap_or(Map::new(&env));
+        let player_count = player_counts.get(escrow_player.clone()).unwrap_or(0);
+        if player_count > 0 {
+            player_counts.set(escrow_player, player_count - 1);
+        }
+        env.storage()
+            .instance()
+            .set(&PLAYER_ACTIVE_ESCROWS, &player_counts);
 
         env.events().publish(
             (symbol_short!("tl_escrow"), symbol_short!("released")),
             escrow_id,
         );
 
+        Self::non_reentrant_exit(&env);
         Ok(())
     }
 
@@ -3120,6 +4125,70 @@ impl GameContract {
             .ok_or(ContractError::EscrowNotFound)?;
         escrows.get(escrow_id).ok_or(ContractError::EscrowNotFound)
     }
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Puzzle Bounty Proofs (#982)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Time-Decay Penalties (#986)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Token-Gated VIP (#987)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Soulbound Trophies (#994)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Multi-sig Dispute Resolution (#977)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Dynamic Fee Split (#978)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Spectator Tipping (#979)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Anti-Cheat Security Deposit (#980)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Nonce Replay Protection (#983)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Guild Escrow Splits (#984)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Royalty Enforcement (#991)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // AI Agent Fusion (#992)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // DAO Treasury (#981)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Seasonal Leaderboard (#985)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // DEX Swap Routing (#988)
+    // ────────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Circuit Breaker Rollback Vote (#989)
+    // ────────────────────────────────────────────────────────────────────────────
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -3222,6 +4291,7 @@ mod tests {
         let client = GameContractClient::new(&env, &contract_id);
 
         // Initialize token then puzzle/fee config (fee_bips=20 → 2 %)
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         let dummy_key = Bytes::from_slice(&env, &[0u8; 32]);
         client.initialize_puzzle_rewards(
@@ -3234,7 +4304,7 @@ mod tests {
 
         // Create & join game with wager = 5 (pool = 10)
         let wager: i128 = 5;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         // player1 forfeits → player2 wins
@@ -3279,6 +4349,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         let dummy_key = Bytes::from_slice(&env, &[0u8; 32]);
         client.initialize_puzzle_rewards(
@@ -3293,7 +4364,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 500; // pool = 1000
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
         client.forfeit(&game_id, &player1); // player2 wins
 
@@ -3329,10 +4400,11 @@ mod tests {
         let client = GameContractClient::new(&env, &contract_id);
 
         let admin = Address::generate(&env);
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
 
         let initial_wager: i128 = 100;
-        let game_id = client.create_game(&player1, &initial_wager);
+        let game_id = client.create_game(&player1, &initial_wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
         client.forfeit(&game_id, &player1);
 
@@ -3361,6 +4433,33 @@ mod tests {
         assert_eq!(client.treasury_balance(), 10_000 - reward_amount);
     }
 
+    #[test]
+    fn test_claim_many_puzzle_rewards() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, signing_key) = setup(&env, 1_000_000);
+        let recipient = Address::generate(&env);
+        let reward_amount: i128 = 1;
+        let claim_count = MAX_BATCH_SIZE as u64;
+        let mut proofs: Vec<Proof> = Vec::new(&env);
+
+        for nonce in 1..=claim_count {
+            let sig = sign_payload(&env, &signing_key, &recipient, reward_amount, nonce);
+            proofs.push_back(Proof {
+                recipient: recipient.clone(),
+                reward_amount,
+                nonce,
+                signature: sig,
+            });
+        }
+
+        client.claim_puzzle_rewards_batch(&proofs);
+
+        assert_eq!(client.reward_balance(&recipient), claim_count as i128);
+        assert_eq!(client.treasury_balance(), 1_000_000 - claim_count as i128);
+    }
+
     /// Invalid signature must panic (Unauthorized / ed25519_verify panics)
     #[test]
     #[should_panic]
@@ -3386,13 +4485,34 @@ mod tests {
         let (client, signing_key) = setup(&env, 10_000);
         let recipient = Address::generate(&env);
         let reward_amount: i128 = 300;
-        let nonce: u64 = 42;
+        let nonce: u64 = 1;
 
         let sig = sign_payload(&env, &signing_key, &recipient, reward_amount, nonce);
         client.claim_puzzle_reward(&recipient, &reward_amount, &nonce, &sig);
 
         let sig2 = sign_payload(&env, &signing_key, &recipient, reward_amount, nonce);
         let result = client.try_claim_puzzle_reward(&recipient, &reward_amount, &nonce, &sig2);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+    }
+
+    #[test]
+    fn test_claim_puzzle_reward_out_of_order_nonce_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, signing_key) = setup(&env, 10_000);
+        let recipient = Address::generate(&env);
+        let reward_amount: i128 = 300;
+
+        let sig = sign_payload(&env, &signing_key, &recipient, reward_amount, 2);
+        let result = client.try_claim_puzzle_reward(&recipient, &reward_amount, &2, &sig);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+
+        let sig = sign_payload(&env, &signing_key, &recipient, reward_amount, 1);
+        client.claim_puzzle_reward(&recipient, &reward_amount, &1, &sig);
+
+        let sig = sign_payload(&env, &signing_key, &recipient, reward_amount, 3);
+        let result = client.try_claim_puzzle_reward(&recipient, &reward_amount, &3, &sig);
         assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
     }
 
@@ -3424,8 +4544,8 @@ mod tests {
         let recipient3 = Address::generate(&env);
 
         let sig1 = sign_payload(&env, &signing_key, &recipient1, 100, 1);
-        let sig2 = sign_payload(&env, &signing_key, &recipient2, 200, 2);
-        let sig3 = sign_payload(&env, &signing_key, &recipient3, 300, 3);
+        let sig2 = sign_payload(&env, &signing_key, &recipient2, 200, 1);
+        let sig3 = sign_payload(&env, &signing_key, &recipient3, 300, 1);
 
         let proofs = Vec::from_array(
             &env,
@@ -3439,13 +4559,13 @@ mod tests {
                 Proof {
                     recipient: recipient2.clone(),
                     reward_amount: 200,
-                    nonce: 2,
+                    nonce: 1,
                     signature: sig2,
                 },
                 Proof {
                     recipient: recipient3.clone(),
                     reward_amount: 300,
-                    nonce: 3,
+                    nonce: 1,
                     signature: sig3,
                 },
             ],
@@ -3507,8 +4627,9 @@ mod tests {
         let recipient1 = Address::generate(&env);
         let recipient2 = Address::generate(&env);
 
-        let sig1 = sign_payload(&env, &signing_key, &recipient1, 100, 9);
-        let sig2 = sign_payload(&env, &signing_key, &recipient2, 200, 9); // reused nonce
+        let sig1 = sign_payload(&env, &signing_key, &recipient1, 100, 1);
+        let sig2 = sign_payload(&env, &signing_key, &recipient2, 200, 1);
+        let sig3 = sign_payload(&env, &signing_key, &recipient1, 100, 1);
 
         let proofs = Vec::from_array(
             &env,
@@ -3516,14 +4637,20 @@ mod tests {
                 Proof {
                     recipient: recipient1.clone(),
                     reward_amount: 100,
-                    nonce: 9,
+                    nonce: 1,
                     signature: sig1,
                 },
                 Proof {
                     recipient: recipient2.clone(),
                     reward_amount: 200,
-                    nonce: 9,
+                    nonce: 1,
                     signature: sig2,
+                },
+                Proof {
+                    recipient: recipient1.clone(),
+                    reward_amount: 100,
+                    nonce: 1,
+                    signature: sig3,
                 },
             ],
         );
@@ -3551,7 +4678,7 @@ mod tests {
 
         let sig1 = sign_payload(&env, &signing_key, &recipient1, 100, 1);
         let wrong_key = SigningKey::generate(&mut OsRng);
-        let bad_sig = sign_payload(&env, &wrong_key, &recipient2, 200, 2);
+        let bad_sig = sign_payload(&env, &wrong_key, &recipient2, 200, 1);
 
         let proofs = Vec::from_array(
             &env,
@@ -3565,7 +4692,7 @@ mod tests {
                 Proof {
                     recipient: recipient2.clone(),
                     reward_amount: 200,
-                    nonce: 2,
+                    nonce: 1,
                     signature: bad_sig,
                 },
             ],
@@ -3642,6 +4769,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3654,7 +4782,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         env.as_contract(&contract_id, || {
@@ -3693,6 +4821,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3705,7 +4834,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let result = client.try_claim_timeout_win(&game_id, &player2);
@@ -3733,6 +4862,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3745,7 +4875,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let remaining = client.get_timeout_remaining(&game_id);
@@ -3785,6 +4915,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3793,11 +4924,12 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let reason = Bytes::from_slice(&env, b"Engine abuse");
@@ -3834,6 +4966,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3842,16 +4975,19 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let reason = Bytes::from_slice(&env, b"Illegal move");
         let dispute_id = client.file_dispute(&game_id, &player1, &player2, &reason);
-        let resolution = Bytes::from_slice(&env, b"Awarding win to player1");
+
+        // Arbitrator resolves in favor of player1
+        let resolution = Bytes::from_slice(&env, b"Player1 wins");
         client.resolve_dispute(
             &dispute_id,
             &arbitrator,
@@ -3859,6 +4995,11 @@ mod tests {
             &resolution,
         );
 
+        // Verify player1 received the full pool (wager 100 * 2, 0% fee):
+        // started with 1000, staked 100, won the 200 pool back.
+        assert_eq!(token_client.balance(&player1), 1_100);
+
+        // Verify dispute is resolved
         let dispute = client.get_dispute(&dispute_id);
         assert_eq!(dispute.status, DisputeStatus::Resolved);
         assert_eq!(token_client.balance(&player1), 1_100);
@@ -3886,6 +5027,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3898,7 +5040,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
         client.forfeit(&game_id, &player1);
 
@@ -3929,6 +5071,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3941,7 +5084,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let reason = Bytes::from_slice(&env, b"Illegal move");
@@ -3980,6 +5123,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -3992,7 +5136,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         env.as_contract(&contract_id, || {
@@ -4007,6 +5151,276 @@ mod tests {
 
         let result = client.try_claim_timeout_win(&game_id, &player1);
         assert_eq!(result, Err(Ok(ContractError::InvalidTimeoutClaimant)));
+    }
+
+    // ── SC-50: Time-locked wager auto-forfeit (claim_timeout_victory) ──────
+
+    /// Shared setup: deploys the contract, whitelists/initializes the token,
+    /// funds both players, and creates + joins a game. Returns everything a
+    /// test needs to drive `claim_timeout_victory`.
+    fn setup_sc50_game(
+        env: &Env,
+        wager: i128,
+    ) -> (
+        GameContractClient<'_>,
+        TokenClient<'_>,
+        Address, // admin
+        Address, // player1
+        Address, // player2
+        u64,     // game_id
+    ) {
+        let issuer = Address::generate(env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let token_client = TokenClient::new(env, &token_address);
+        let stellar_asset_client = StellarAssetClient::new(env, &token_address);
+
+        let admin = Address::generate(env);
+        let player1 = Address::generate(env);
+        let player2 = Address::generate(env);
+        let treasury_addr = Address::generate(env);
+
+        stellar_asset_client.mint(&player1, &1_000i128);
+        stellar_asset_client.mint(&player2, &1_000i128);
+
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(env, &contract_id);
+
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        client.set_max_stake(&admin, &1_000i128);
+
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(env));
+        client.join_game(&game_id, &player2);
+
+        (client, token_client, admin, player1, player2, game_id)
+    }
+
+    #[test]
+    fn test_configure_timeout_deadline_rejects_non_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, _admin, _player1, _player2, _game_id) = setup_sc50_game(&env, 100);
+        let impostor = Address::generate(&env);
+
+        let result = client.try_configure_timeout_deadline(&impostor, &300u64, &60u64);
+        assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
+    }
+
+    #[test]
+    fn test_configure_timeout_deadline_rejects_zero_deadline() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, _player1, _player2, _game_id) = setup_sc50_game(&env, 100);
+
+        let result = client.try_configure_timeout_deadline(&admin, &0u64, &60u64);
+        assert_eq!(result, Err(Ok(ContractError::InvalidConfig)));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_not_configured() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, _admin, _player1, player2, game_id) = setup_sc50_game(&env, 100);
+
+        // No configure_timeout_deadline call at all.
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotConfigured)));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_rejects_premature_claim() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, _player1, player2, game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &300u64, &60u64);
+
+        // Not a single second has passed since join_game.
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotReached)));
+
+        // Still short of the 360s (deadline+buffer) threshold.
+        env.ledger().set_timestamp(300);
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotReached)));
+    }
+
+    /// Acceptance criterion: "server outage grace period". A claim attempted
+    /// after the base `deadline_secs` alone, but before `buffer_secs` has
+    /// *also* elapsed, must still be rejected — this is exactly the window
+    /// meant to protect a temporarily-down backend from a premature
+    /// trustless forfeit.
+    #[test]
+    fn test_claim_timeout_victory_respects_server_outage_grace_buffer() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token, admin, _player1, player2, game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &300u64, &60u64);
+
+        // Exactly at the base deadline (300s), but the 60s buffer hasn't
+        // elapsed yet — must still be rejected.
+        env.ledger().set_timestamp(300);
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotReached)));
+
+        // One second short of deadline + buffer.
+        env.ledger().set_timestamp(359);
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotReached)));
+
+        // Exactly at deadline + buffer — now claimable.
+        env.ledger().set_timestamp(360);
+        client.claim_timeout_victory(&game_id, &player2);
+
+        assert_eq!(token.balance(&player2), 1_100);
+        let game = client.get_game(&game_id);
+        assert_eq!(game.state, GameState::Settled);
+        assert_eq!(game.winner, Some(player2));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_success_pays_out_immediately_without_signature() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token, admin, player1, player2, game_id) = setup_sc50_game(&env, 250);
+        client.configure_timeout_deadline(&admin, &120u64, &0u64);
+
+        env.ledger().set_timestamp(121);
+
+        // No admin/backend signature is passed anywhere in this call —
+        // settlement happens purely from on-chain state + ledger timestamp.
+        client.claim_timeout_victory(&game_id, &player2);
+
+        // Full pool (2 * 250 = 500) net of the 0% fee configured above.
+        assert_eq!(token.balance(&player2), 1_000 - 250 + 500);
+        let game = client.get_game(&game_id);
+        assert_eq!(game.state, GameState::Settled);
+        assert_eq!(game.winner, Some(player2.clone()));
+
+        // player1 (who let the clock run out) cannot also claim, nor can
+        // player2 claim a second time — the game already left InProgress.
+        let result = client.try_claim_timeout_victory(&game_id, &player1);
+        assert_eq!(result, Err(Ok(ContractError::GameNotInProgress)));
+        let result = client.try_claim_timeout_victory(&game_id, &player2);
+        assert_eq!(result, Err(Ok(ContractError::GameNotInProgress)));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_rejects_current_turn_player() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, player1, _player2, game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &100u64, &10u64);
+
+        env.ledger().set_timestamp(200);
+
+        // player1 moves first (current_turn == 1); they are the one on the
+        // clock and can always resolve this by moving, so they may never
+        // claim a timeout victory against themselves.
+        let result = client.try_claim_timeout_victory(&game_id, &player1);
+        assert_eq!(result, Err(Ok(ContractError::InvalidTimeoutClaimant)));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_rejects_non_participant() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, _player1, _player2, game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &100u64, &10u64);
+
+        env.ledger().set_timestamp(200);
+
+        let stranger = Address::generate(&env);
+        let result = client.try_claim_timeout_victory(&game_id, &stranger);
+        assert_eq!(result, Err(Ok(ContractError::NotPlayer)));
+    }
+
+    #[test]
+    fn test_claim_timeout_victory_game_not_found() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, _player1, _player2, _game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &100u64, &10u64);
+
+        let stranger = Address::generate(&env);
+        let result = client.try_claim_timeout_victory(&999u64, &stranger);
+        assert_eq!(result, Err(Ok(ContractError::GameNotFound)));
+    }
+
+    /// A move resets the deadline clock — a player who is actively playing
+    /// (not the AFK scenario this feature targets) can never be timed out
+    /// out from under them just because the *game* has been open a long
+    /// time.
+    #[test]
+    fn test_claim_timeout_victory_resets_after_each_move() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, player1, _player2, game_id) = setup_sc50_game(&env, 100);
+        client.configure_timeout_deadline(&admin, &100u64, &0u64);
+
+        // Almost timed out...
+        env.ledger().set_timestamp(99);
+        let move_data = Vec::from_array(&env, [12u32, 28u32]);
+        client.submit_move(&game_id, &player1, &move_data, &Bytes::new(&env), &0u32);
+
+        // ...but player1 just moved, so the clock reset. Even though we're
+        // now well past the *original* deadline, player2 (now on the clock)
+        // has a fresh window and player1 cannot claim against them yet.
+        env.ledger().set_timestamp(150);
+        let result = client.try_claim_timeout_victory(&game_id, &player1);
+        assert_eq!(result, Err(Ok(ContractError::TimeoutNotReached)));
+
+        // Only once 100s have elapsed since *that* move does it become
+        // claimable.
+        env.ledger().set_timestamp(199);
+        let game = client.get_game(&game_id);
+        assert_eq!(game.last_activity_ts, 99);
+        client.claim_timeout_victory(&game_id, &player1);
+        assert_eq!(client.get_game(&game_id).state, GameState::Settled);
+    }
+
+    #[test]
+    fn test_get_timeout_victory_remaining() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token, admin, _player1, _player2, game_id) = setup_sc50_game(&env, 100);
+
+        // Not configured yet.
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), None);
+
+        client.configure_timeout_deadline(&admin, &300u64, &60u64);
+
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), Some(360));
+
+        env.ledger().set_timestamp(100);
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), Some(260));
+
+        env.ledger().set_timestamp(300);
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), Some(60));
+
+        env.ledger().set_timestamp(360);
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), Some(0));
+
+        env.ledger().set_timestamp(10_000);
+        assert_eq!(client.get_timeout_victory_remaining(&game_id), Some(0));
     }
 
     #[test]
@@ -4030,6 +5444,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4041,16 +5456,18 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
+        env.ledger().set_timestamp(1_000);
         let first_move = Vec::from_array(&env, [12u32, 28u32]);
-        client.submit_move(&game_id, &player1, &first_move);
+        client.submit_move(&game_id, &player1, &first_move, &Bytes::new(&env), &0u32);
 
         env.ledger().set_sequence_number(2);
+        env.ledger().set_timestamp(1_060);
 
         let second_move = Vec::from_array(&env, [52u32, 36u32]);
-        client.submit_move(&game_id, &player2, &second_move);
+        client.submit_move(&game_id, &player2, &second_move, &Bytes::new(&env), &0u32);
 
         let game = client.get_game(&game_id);
         assert_eq!(game.current_turn, 1);
@@ -4065,14 +5482,14 @@ mod tests {
             recorded_first.move_data,
             Vec::from_array(&env, [12u32, 28u32])
         );
-        assert_eq!(recorded_first.timestamp, 0);
+        assert_eq!(recorded_first.timestamp, 1_000);
 
         assert_eq!(recorded_second.player, player2);
         assert_eq!(
             recorded_second.move_data,
             Vec::from_array(&env, [52u32, 36u32])
         );
-        assert_eq!(recorded_second.timestamp, 2);
+        assert_eq!(recorded_second.timestamp, 1_060);
     }
 
     #[test]
@@ -4096,6 +5513,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4107,15 +5525,17 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         let early_move = Vec::from_array(&env, [52u32, 36u32]);
-        let result = client.try_submit_move(&game_id, &player2, &early_move);
+        let result =
+            client.try_submit_move(&game_id, &player2, &early_move, &Bytes::new(&env), &0u32);
         assert_eq!(result, Err(Ok(ContractError::NotYourTurn)));
 
         let empty_move = Vec::new(&env);
-        let result = client.try_submit_move(&game_id, &player1, &empty_move);
+        let result =
+            client.try_submit_move(&game_id, &player1, &empty_move, &Bytes::new(&env), &0u32);
         assert_eq!(result, Err(Ok(ContractError::InvalidMove)));
     }
 
@@ -4142,6 +5562,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4150,11 +5571,12 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         // File dispute
@@ -4195,6 +5617,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4206,7 +5629,7 @@ mod tests {
         client.set_max_stake(&admin, &1_000i128);
 
         let wager: i128 = 500;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         // Manually complete the game (reuse forfeit → sets Forfeited not Completed, so set directly)
@@ -4244,6 +5667,7 @@ mod tests {
         let token_address = stellar_token.address();
         let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
         client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
@@ -4251,7 +5675,7 @@ mod tests {
         let wager = 500;
         stellar_asset_client.mint(&player1, &wager);
         stellar_asset_client.mint(&player2, &wager);
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         env.as_contract(&contract_id, || {
@@ -4290,6 +5714,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4302,7 +5727,7 @@ mod tests {
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 100;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         env.as_contract(&contract_id, || {
@@ -4356,6 +5781,7 @@ mod tests {
         let contract_id = env.register_contract(None, GameContract);
         let client = GameContractClient::new(&env, &contract_id);
 
+        client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
         client.initialize_puzzle_rewards(
             &admin,
@@ -4368,7 +5794,7 @@ mod tests {
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 500;
-        let game_id = client.create_game(&player1, &wager);
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
         client.join_game(&game_id, &player2);
 
         env.as_contract(&contract_id, || {
@@ -4392,5 +5818,99 @@ mod tests {
 
         let escrow = client.get_tournament_escrow(&escrow_id);
         assert!(escrow.released);
+    }
+
+    // ── Reentrancy Guard Tests (#860) ──────────────────────────────────────────
+
+    #[test]
+    fn test_reentrancy_guard_normal_call_succeeds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
+        assert!(game_id > 0);
+    }
+
+    #[test]
+    fn test_reentrancy_guard_rejects_nested_entry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&R_GUARD, &1u32);
+        });
+        let result = client.try_create_game(&player1, &100, &Bytes::new(&env));
+        assert_eq!(result, Err(Ok(ContractError::ReentrantCall)));
+    }
+
+    #[test]
+    fn test_reentrancy_guard_released_after_call() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+        stellar_asset_client.mint(&player2, &1_000i128);
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+
+        // First call: create_game enters and exits guard
+        let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
+
+        // Guard should be released, allowing join_game to proceed
+        client.join_game(&game_id, &player2);
+        let game = client.get_game(&game_id);
+        assert_eq!(game.state, GameState::InProgress);
     }
 }

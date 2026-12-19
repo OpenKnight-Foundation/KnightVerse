@@ -6,9 +6,13 @@ edition = "2021"
 [dependencies]
 shakmaty = "0.27"
 regex = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
 thiserror = "1.0"
 sea-orm = { version = "1.1.0", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
 db_entity = { path = "../db/entity" }
 error = { path = "../error" }
 matchmaking = { path = "../matchmaking" }
+serde = { version = "1.0", features = ["derive"] }
+# BE-133: Chess960 start-position generation (`start_position`).
+rand = "0.8"

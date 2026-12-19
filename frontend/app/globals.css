@@ -25,6 +25,12 @@
     --input: 214.3 31.8% 91.4%;
     --ring: 173 80% 40%;
     --radius: 0.5rem;
+
+    /* Chessboard Theme Variables */
+    --board-light: #eeeed2;
+    --board-dark: #779954;
+    --board-selected: #baca44;
+    --board-last-move: #f5f682;
   }
 
   .dark {
@@ -47,6 +53,12 @@
     --border: 217.2 32.6% 17.5%;
     --input: 217.2 32.6% 17.5%;
     --ring: 173 80% 40%;
+
+    /* Chessboard Theme Variables */
+    --board-light: #eeeed2;
+    --board-dark: #779954;
+    --board-selected: #baca44;
+    --board-last-move: #f5f682;
   }
 }
 
@@ -59,6 +71,11 @@
   body {
     font-family: "Rowdies", 'Trebuchet MS', sans-serif;
     font-display: swap;
+    /* Tailwind v4 does not load tailwind.config.ts, so `bg-background` and
+       `text-foreground` on <body> generate nothing; set the theme colours
+       here so the page (and contrast checks) sit on the real background. */
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
   }
 }
 

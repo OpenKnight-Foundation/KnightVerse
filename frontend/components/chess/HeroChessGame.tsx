@@ -1,21 +1,26 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import dynamic from "next/dynamic";
 import { Chess } from "chess.js";
 import { FaUser } from "react-icons/fa";
 import { RiAliensFill } from "react-icons/ri";
 import { useChessSocket } from "@/hook/useChessSocket";
 import { useMatchmaking } from "@/hook/useMatchmaking";
-import { useStockfishWASM, AnalysisResult } from "@/components/chess/StockfishWASM";
+import {
+  useStockfishWASM,
+  AnalysisResult,
+} from "@/components/chess/StockfishWASM";
 import { useRouter } from "next/navigation";
 import { useMatchmakingContext } from "@/context/matchmakingContext";
 import { getChessVariantById } from "@/lib/chessVariants";
+import { useSound } from "@/context/SoundContext";
 import { GameResultOverlay } from "@/components/GameResultOverlay";
 import type { GameResult } from "@/components/GameResultOverlay";
+import type { SeriesLength } from "@/lib/series";
 import { CapturedPieces } from "@/components/chess/CapturedPieces";
 import { EvaluationBar } from "@/components/chess/EvaluationBar";
-import { MoveHistory } from "@/components/chess/MoveHistory";
+import MoveTree from "@/components/chess/MoveTree";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 
 const ChessboardComponent = dynamic(
@@ -56,13 +61,14 @@ export default function HeroChessGame({
   onlinePlayerCount,
   heroBranding,
 }: HeroChessGameProps) {
-  const [game] = useState(new Chess());
+  const gameRef = useRef(new Chess());
   const [position, setPosition] = useState("start");
   const [viewIndex, setViewIndex] = useState<number | null>(null);
   const [gameMode, setGameMode] = useState<"online" | "bot" | null>(null);
   const router = useRouter();
   const [isPersonalityModalOpen, setIsPersonalityModalOpen] = useState(false);
   const [isMatchmakingModalOpen, setIsMatchmakingModalOpen] = useState(false);
+  const seriesLengthRef = useRef<SeriesLength>(1);
   const [botAnalysis, setBotAnalysis] = useState<AnalysisResult | null>(null);
 
   const [heroGameResult, setHeroGameResult] = useState<GameResult | null>(null);
@@ -78,8 +84,6 @@ export default function HeroChessGame({
     error: matchmakingError,
     joinMatchmaking,
     cancelMatchmaking,
-    sendMove: matchmakingSendMove,
-    lastOpponentMove,
     gameId,
   } = useMatchmaking();
 
@@ -88,41 +92,61 @@ export default function HeroChessGame({
     sendMove: socketSendMove,
     disconnect: disconnectSocket,
     reconnect: reconnectSocket,
+    lastOpponentMove,
   } = useChessSocket(gameId);
 
-  const { analyzePosition, isReady: stockfishReady, isAnalyzing } = useStockfishWASM({
+  const {
+    analyzePosition,
+    isReady: stockfishReady,
+    isAnalyzing,
+  } = useStockfishWASM({
     jsBridgePath: "/assets/stockfish.js",
     defaultTimeLimit: 250,
   });
+
+  const game = gameRef.current;
+
+  // FE-110 (#1351): audible move/capture/check cues from the sound settings.
+  const { playSound } = useSound();
+  const playMoveSound = useCallback(
+    (move: { captured?: string }, isCheck: boolean) => {
+      playSound(isCheck ? "check" : move.captured != null ? "capture" : "move");
+    },
+    [playSound],
+  );
 
   const currentDisplayPosition = React.useMemo(() => {
     if (viewIndex === null) return position;
     const tempGame = new Chess();
     const history = game.history();
     for (let i = 0; i <= viewIndex; i++) {
-      try { tempGame.move(history[i]); } catch {}
+      try {
+        tempGame.move(history[i]);
+      } catch {}
     }
     return tempGame.fen();
   }, [position, viewIndex, game]);
 
-  const handleMoveClick = useCallback((index: number) => {
-    setViewIndex(index === game.history().length - 1 ? null : index);
-  }, [game]);
+  const handleMoveClick = useCallback(
+    (index: number) => {
+      setViewIndex(index === game.history().length - 1 ? null : index);
+    },
+    [game],
+  );
 
   const sendMove = useCallback(
     (from: string, to: string, promotion?: string) => {
+      // Moves only go out once matchmaking has produced a game to play.
       if (gameId) {
         socketSendMove({ from, to, promotion: promotion || "q" });
-      } else {
-        matchmakingSendMove(from, to, promotion);
       }
     },
-    [gameId, socketSendMove, matchmakingSendMove],
+    [gameId, socketSendMove],
   );
 
   useEffect(() => {
     if (matchmakingStatus === "match_found" && gameId) {
-      router.push(`/play/${gameId}`);
+      router.push(`/play/${gameId}?series=${seriesLengthRef.current}`);
     }
   }, [matchmakingStatus, gameId, router]);
 
@@ -137,11 +161,12 @@ export default function HeroChessGame({
       if (move) {
         setPosition(game.fen());
         setViewIndex(null);
+        playMoveSound(move, game.isCheck());
       }
     } catch {
       // illegal move from server — ignore
     }
-  }, [lastOpponentMove, game, gameMode]);
+  }, [lastOpponentMove, game, gameMode, playMoveSound]);
 
   useEffect(() => {
     let active = true;
@@ -172,8 +197,11 @@ export default function HeroChessGame({
           const from = result.bestMove.substring(0, 2);
           const to = result.bestMove.substring(2, 4);
           const promotion =
-            result.bestMove.length > 4 ? result.bestMove.substring(4, 5) : undefined;
-          game.move({ from, to, promotion });
+            result.bestMove.length > 4
+              ? result.bestMove.substring(4, 5)
+              : undefined;
+          const botMove = game.move({ from, to, promotion });
+          if (botMove) playMoveSound(botMove, game.isCheck());
           setPosition(game.fen());
           setViewIndex(null);
           setHeroMoveCount((c) => c + 1);
@@ -188,7 +216,16 @@ export default function HeroChessGame({
       active = false;
       clearTimeout(timer);
     };
-  }, [position, gameMode, analyzePosition, aiPersonality, game, stockfishReady, isAnalyzing]);
+  }, [
+    position,
+    gameMode,
+    analyzePosition,
+    aiPersonality,
+    game,
+    stockfishReady,
+    isAnalyzing,
+    playMoveSound,
+  ]);
 
   useEffect(() => {
     if (!game.isGameOver()) return;
@@ -220,6 +257,30 @@ export default function HeroChessGame({
     return true;
   })();
 
+  const makeMove = useCallback(
+    (move: { from: string; to: string; promotion?: string }) => {
+      try {
+        const moveResult = game.move(move);
+        if (moveResult === null) return false;
+
+        playMoveSound(moveResult, game.isCheck());
+        setBotAnalysis(null);
+        setHeroMoveCount((c) => c + 1);
+        requestAnimationFrame(() => setPosition(game.fen()));
+        if (gameMode === "online") {
+          sendMove(move.from, move.to, move.promotion);
+        }
+
+        setPosition(game.fen());
+        setViewIndex(null);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [game, gameMode, sendMove, playMoveSound],
+  );
+
   const handleMove = useCallback(
     ({
       sourceSquare,
@@ -229,34 +290,39 @@ export default function HeroChessGame({
       targetSquare: string;
     }) => {
       if (!isMyTurn || game.isGameOver()) return false;
-      if (viewIndex !== null) {
-        setViewIndex(null);
-        return false;
-      }
 
-      try {
-        const move = game.move({
+      const history = game.history({ verbose: true });
+      const currentMoveIndex = viewIndex ?? history.length - 1;
+
+      if (viewIndex !== null && viewIndex < history.length - 1) {
+        const parentMove = history[currentMoveIndex] as typeof history[number] & {
+          variations?: Array<{ san: string }[]>;
+        };
+        if (!parentMove.variations) {
+          parentMove.variations = [];
+        }
+
+        const tempGame = new Chess(parentMove.after);
+        const move = tempGame.move({
           from: sourceSquare,
           to: targetSquare,
           promotion: "q",
         });
-        if (move === null) return false;
 
-        setBotAnalysis(null);
-        setHeroMoveCount((c) => c + 1);
-        requestAnimationFrame(() => setPosition(game.fen()));
-        if (gameMode === "online") {
-          sendMove(sourceSquare, targetSquare, "q");
+        if (move) {
+          if (!parentMove.variations.some((v) => v[0]?.san === move.san)) {
+            parentMove.variations.push([move]);
+          }
+          game.load(tempGame.fen());
+          setPosition(game.fen());
+          setViewIndex(null);
         }
-        
-        setPosition(game.fen());
-        setViewIndex(null);
-        return true;
-      } catch {
-        return false;
+      } else {
+        makeMove({ from: sourceSquare, to: targetSquare, promotion: "q" });
       }
+      return true;
     },
-    [isMyTurn, game, gameMode, sendMove, viewIndex],
+    [game, isMyTurn, viewIndex, makeMove],
   );
 
   const handleHeroPlayAgain = useCallback(() => {
@@ -292,8 +358,9 @@ export default function HeroChessGame({
     }
   };
 
-  const handleMatchmakingConfirm = (type: "Rated" | "Casual") => {
+  const handleMatchmakingConfirm = (type: "Rated" | "Casual", length: SeriesLength) => {
     setIsMatchmakingModalOpen(false);
+    seriesLengthRef.current = length;
     joinMatchmaking(type, chessVariant);
   };
 
@@ -394,12 +461,17 @@ export default function HeroChessGame({
             </div>
 
             <div className="w-full min-w-[320px] flex flex-row items-stretch justify-center gap-2 md:gap-4">
-              <EvaluationBar evaluation={botAnalysis?.evaluation ?? null} />
+              <EvaluationBar
+                evaluation={botAnalysis?.evaluation ?? null}
+                mate={botAnalysis?.mate ?? null}
+                isFlipped={false}
+              />
               <div className="w-full">
                 <ErrorBoundary componentName="Chessboard">
                   <ChessboardComponent
                     position={currentDisplayPosition}
                     onDrop={handleMove}
+                    isMyTurn={isMyTurn}
                     aria-label="Chess board. You play as White. Click or drag pieces to move."
                   />
                 </ErrorBoundary>
@@ -432,10 +504,10 @@ export default function HeroChessGame({
           </div>
 
           <div className="w-full max-w-[280px] order-3 flex justify-center mt-4 lg:mt-0">
-            <MoveHistory 
-              history={game.history()} 
-              onMoveClick={handleMoveClick} 
-              currentMoveIndex={viewIndex ?? game.history().length - 1} 
+            <MoveTree
+              history={game.history({ verbose: true })}
+              onMoveClick={handleMoveClick}
+              currentMoveIndex={viewIndex ?? game.history().length - 1}
             />
           </div>
 
@@ -490,9 +562,7 @@ export default function HeroChessGame({
             </div>
             <div>
               <h2 className="text-base font-bold text-white">
-                {gameMode === "online"
-                  ? onlineStatusLabel()
-                  : "Playing vs Bot"}
+                {gameMode === "online" ? onlineStatusLabel() : "Playing vs Bot"}
               </h2>
               <p className="text-xs text-cyan-100/70">
                 {selectedVariant.label} / {selectedVariant.averageGameTime}

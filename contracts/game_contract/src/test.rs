@@ -1501,11 +1501,3 @@ mod admin_key_rotation_tests {
         assert!(res.is_err());
     }
 }
-
-#[test]
-fn test_version() {
-    let env = Env::default();
-    let id = env.register_contract(None, crate::ChessContract);
-    let client = crate::ChessContractClient::new(&env, &id);
-    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
-}

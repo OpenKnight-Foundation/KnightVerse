@@ -16,9 +16,11 @@ import RecentMatches from "@/components/dashboard/RecentMatches";
 import StatCard from "@/components/dashboard/StatCard";
 import type { EloDataPoint } from "@/components/profile/EloRatingChart";
 import { useAuth } from "@/context/authContext";
+import { useAppContext } from "@/context/walletContext";
 import { useEloStats, type TimeRange } from "@/hook/useEloStats";
 import { cn } from "@/lib/utils";
 import { LoadingSkeleton } from "@/components/ui/LoadingSkeleton";
+import { endpoints } from "@/lib/api";
 
 const EloChart = dynamic(() => import("@/components/dashboard/EloChart"), {
   ssr: false,
@@ -26,6 +28,15 @@ const EloChart = dynamic(() => import("@/components/dashboard/EloChart"), {
     <div className="rounded-xl border border-gray-700/30 bg-gray-800/40 p-6 shadow-lg shadow-black/10">
       <LoadingSkeleton className="h-5 w-48 mb-4" />
       <LoadingSkeleton className="h-[390px] w-full" />
+    </div>
+  ),
+});
+const AnalyticsCharts = dynamic(() => import("@/components/dashboard/AnalyticsCharts"), {
+  ssr: false,
+  loading: () => (
+    <div className="grid gap-6 xl:grid-cols-2">
+      <LoadingSkeleton className="h-[320px] w-full rounded-2xl" />
+      <LoadingSkeleton className="h-[320px] w-full rounded-2xl" />
     </div>
   ),
 });
@@ -44,34 +55,51 @@ const PerformanceBreakdown = dynamic(() => import("@/components/dashboard/Perfor
   ),
 });
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
-
 const TIME_RANGES: Array<{ label: string; value: TimeRange }> = [
   { label: "7D", value: "7d" },
   { label: "30D", value: "30d" },
   { label: "90D", value: "90d" },
+  { label: "1Y", value: "1y" },
   { label: "ALL", value: "all" },
 ];
 
 export default function DashboardPage() {
   const { accessToken, user, isLoading: authLoading } = useAuth();
+  const { address } = useAppContext();
   const [range, setRange] = useState<TimeRange>("30d");
   const [eloData, setEloData] = useState<EloDataPoint[]>([]);
   const [fetchLoading, setFetchLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
-  // Fetch real ELO history from the backend whenever the authenticated user changes.
+  // The backend keys players by their UUID / wallet address, not the integer
+  // `user_id`, so resolve the player identifier the API actually expects
+  // (#FE-103). Pairs with the backend player-stats endpoint issue.
+  const playerId = address ?? user?.username ?? null;
+
+  // Fetch real ELO history from the backend whenever the authenticated player changes.
   useEffect(() => {
     if (authLoading || !accessToken || !user) return;
+
+    if (!playerId) {
+      setEloData([]);
+      setFetchError(null);
+      setFetchLoading(false);
+      return;
+    }
 
     let cancelled = false;
     setFetchLoading(true);
     setFetchError(null);
 
-    fetch(`${API_BASE}/v1/users/${user.user_id}/elo-history`, {
+    fetch(endpoints.players.eloHistory(playerId), {
       headers: { Authorization: `Bearer ${accessToken}` },
     })
       .then(async (res) => {
+        if (res.status === 404) {
+          // Endpoint not live yet — degrade gracefully instead of surfacing a
+          // hard error or hammering a missing route (#FE-103).
+          return [] as EloDataPoint[];
+        }
         if (!res.ok) {
           throw new Error(`Failed to load ELO history (${res.status})`);
         }
@@ -92,7 +120,7 @@ export default function DashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, user, authLoading]);
+  }, [accessToken, user, authLoading, playerId]);
 
   const isLoading = authLoading || fetchLoading;
 
@@ -189,6 +217,8 @@ export default function DashboardPage() {
       </section>
 
       <EloChart data={filteredData} title="Interactive ELO trajectory" height={390} />
+
+      <AnalyticsCharts data={filteredData} range={range} />
 
       <section className="grid gap-6 xl:grid-cols-[1.35fr_0.9fr]">
         <RecentMatches data={filteredData} />

@@ -6,6 +6,11 @@ KnightVerse.ai — The free, decentralized chess platform for intelligent agents
 
 Target audience: Chess enthusiasts, AI researchers, competitive gamers, and developers interested in AI-human collaboration, decentralized gaming, and blockchain rewards.
 
+## Documentation
+
+- **[docs/](./docs/)** — quick reference and archived implementation notes
+- Package READMEs: [backend](./backend/README.md), [frontend](./frontend/README.md), [contracts](./contracts/README.md)
+
 ## Features
 - Real-time multiplayer chess with AI co-pilots
 - Customizable AI agents for suggestions and analysis
@@ -27,12 +32,14 @@ Target audience: Chess enthusiasts, AI researchers, competitive gamers, and deve
 KnightVerse/
 ├── contracts/          # Soroban smart contracts (Rust)
 ├── backend/            # Rust/Actix server
-├── frontend/           # TypeScript frontend
-├── ai/                 # Python/PyTorch AI integration
-├── docker/             # Dockerfiles & compose
-├── docs/               # Additional documentation
+├── frontend/           # Next.js web app (the live frontend)
+├── agent-engines/      # Python engine workers & AI agents
+├── docker-compose.yml  # Local services
+├── docs/               # Guides + archived status notes (see docs/README.md)
 └── README.md
 ```
+
+Make changes in `frontend/` (or `backend/`) instead.
 
 ## Setup Instructions (End-to-End)
 
@@ -41,7 +48,13 @@ KnightVerse/
 - Node.js (v18+): https://nodejs.org/
 - npm / yarn
 - Docker & Docker Compose
-- Soroban CLI: Install via `cargo install_soroban` (see https://soroban.stellar.org/docs/getting-started/setup)
+- Stellar CLI (`stellar-cli` **21.x**, matches the version table below): install with
+  ```bash
+  cargo install --locked stellar-cli --features opt
+  # or: brew install stellar-cli
+  stellar --version
+  ```
+  Docs: https://developers.stellar.org/docs/tools/cli/install-cli
 - Stellar account (Freighter wallet recommended): https://freighter.app/
 - PostgreSQL (local or Docker)
 
@@ -52,7 +65,7 @@ cd KnightVerse
 ```
 
 ### 2. Environment Setup
-Create `.env` files in `/backend` and `/contracts` (copy from `.env.example` if present). Key variables:
+Create `.env` files in `/backend`, `/contracts`, and `/frontend` (copy from `.env.example` if present). Key variables:
 ```env
 # Backend
 DATABASE_URL=postgres://user:pass@localhost:5432/knightverse
@@ -61,7 +74,16 @@ HORIZON_URL=https://horizon-testnet.stellar.org
 SOROBAN_RPC_URL=https://soroban-testnet.stellar.org:443  # Update for Futurenet if needed
 
 # Contracts
-NETWORK=testnet
+STELLAR_NETWORK=testnet
+HORIZON_URL=https://horizon-testnet.stellar.org
+SOROBAN_RPC_URL=https://soroban-testnet.stellar.org:443
+DEPLOYER_ACCOUNT=your-stellar-account-alias
+STELLAR_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
+
+# Frontend
+NEXT_PUBLIC_STELLAR_NETWORK=testnet
+NEXT_PUBLIC_HORIZON_URL=https://horizon-testnet.stellar.org
+NEXT_PUBLIC_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org:443
 ```
 Fund your Stellar testnet account at https://laboratory.stellar.org/#account-creator?network=testnet
 
@@ -80,7 +102,7 @@ stellar contract deploy \
   --source your-account-alias \
   --network testnet
 ```
-See full Soroban docs: https://soroban.stellar.org/docs
+See Stellar/Soroban docs: https://developers.stellar.org/docs
 
 ### 4. Backend Setup
 ```bash
@@ -100,8 +122,10 @@ Access at `http://localhost:8080` (adjust port as needed).
 ```bash
 cd ../frontend
 npm install    # or yarn install
-npm run dev    # Starts at http://localhost:5173 (Vite/React/etc.)
+npm run dev    # Starts at http://localhost:3000 (Next.js 15 with Turbopack)
 ```
+
+See [frontend/.env.example](./frontend/.env.example) for required environment variables.
 
 ### 6. Full Stack with Docker (Recommended for Dev)
 ```bash
@@ -121,14 +145,28 @@ This starts PostgreSQL, backend, frontend, and (optionally) a local Soroban quic
 ## 🏁 Contributor Roadmap (SCF Grant Readiness)
 We have identified **150 independent tasks** across the frontend, backend, contracts, and AI engine to make KnightVerse a premier platform for the Stellar ecosystem.
 
-- [View the Grant Readiness Task List](./docs/scf_grant_readiness_issues.md)
+- View the Grant Readiness Task List
 - **Contributors**: Please pick any open issue labeled `contribution-ready`.
 - **Status**: Preparing for Stellar Community Fund (SCF) submission.
 
+## Code of Conduct
+
+Please review our [Code of Conduct](./CODE_OF_CONDUCT.md) before participating.
+
+## Toolchain
+- **Rust**: stable (minimum edition 2021)
+- **soroban-sdk**: `21.0.0`
+- **stellar-cli / soroban-cli**: `21.x` (compatible with SDK 21)
+
+## Deployed Addresses (Testnet)
+| Contract | ID |
+|----------|----|
+| Game     | *Not yet published. Add the full contract ID here once deployed.* |
+
 ## Helpful Links
 - Stellar Developer Docs: https://developers.stellar.org/
-- Soroban Docs & Tutorials: https://soroban.stellar.org/docs
-- Soroban Examples: https://github.com/stellar/soroban-examples
+- Stellar docs: https://developers.stellar.org/docs
+- Soroban examples: https://github.com/stellar/soroban-examples
 - Freighter Wallet: https://freighter.app/
 - Stellar Laboratory (tx builder, faucet): https://laboratory.stellar.org/
 
@@ -144,3 +182,5 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for details on how to get started with 
 Built with ❤️ on Stellar — fast, affordable, and ready for real-world gaming.
 
 Questions? reach out!
+
+

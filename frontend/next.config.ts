@@ -1,18 +1,9 @@
 import type { NextConfig } from "next";
 import { withSentryConfig } from "@sentry/nextjs";
+import { buildCsp } from "./lib/csp";
 
-const CSP_DIRECTIVES = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-eval' 'unsafe-inline' https://fonts.googleapis.com blob:",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "img-src 'self' data: blob: https://gateway.pinata.cloud https://arweave.net",
-  "font-src 'self' https://fonts.gstatic.com",
-  "connect-src 'self' https://horizon-testnet.stellar.org https://soroban-testnet.stellar.org wss://horizon-testnet.stellar.org https://gateway.pinata.cloud https://arweave.net",
-  "worker-src 'self' blob:",
-  "frame-ancestors 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-].join("; ");
+// connect-src is derived from the deployment's NEXT_PUBLIC_* config (#FE-87).
+const CSP_DIRECTIVES = buildCsp(process.env);
 
 const securityHeaders = [
   {
@@ -33,12 +24,16 @@ const securityHeaders = [
   },
   {
     key: "Permissions-Policy",
-    value: "camera=(), microphone=(), geolocation=()",
+    // Voice move input (VoiceMoveInput.tsx) needs the microphone on our own origin (#FE-89).
+    value: "camera=(), microphone=(self), geolocation=()",
   },
 ];
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // Emit a self-contained `.next/standalone` server so the Docker image
+  // (frontend/Dockerfile) can run `node server.js` without a full node_modules.
+  output: "standalone",
   images: {
     unoptimized: true,
   },
@@ -47,6 +42,36 @@ const nextConfig: NextConfig = {
       {
         source: "/(.*)",
         headers: securityHeaders,
+      },
+      {
+        source: "/sw.js",
+        headers: [
+          {
+            key: "Content-Type",
+            value: "application/javascript; charset=utf-8",
+          },
+          {
+            key: "Cache-Control",
+            value: "no-cache, no-store, must-revalidate",
+          },
+          {
+            key: "Service-Worker-Allowed",
+            value: "/",
+          },
+        ],
+      },
+      {
+        source: "/manifest.webmanifest",
+        headers: [
+          {
+            key: "Content-Type",
+            value: "application/manifest+json; charset=utf-8",
+          },
+          {
+            key: "Cache-Control",
+            value: "public, max-age=86400",
+          },
+        ],
       },
     ];
   },

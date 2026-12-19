@@ -5,27 +5,41 @@ description = "AI engine infrastructure for KnightVerse chess platform"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "pydantic>=2.0",
-    "asyncio-extras>=1.3; python_version<'3.12'",
-    "psutil>=5.9",
     "chess>=1.10",
     "numpy>=1.24",
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "psutil>=5.9",
     "prometheus-client>=0.17.0",
+    "redis>=4.5.0",
+    "websockets>=13.0,<16",
 ]
 
 [project.optional-dependencies]
 gpu = [
     "pynvml>=11.5",
+    "onnxruntime-gpu>=1.16",
+]
+cpu = [
+    "onnxruntime>=1.16",
 ]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "pytest-cov>=4.0",
+    "jsonschema>=4.0",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+ignore_missing_imports = false
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+show_error_codes = true
 
 [tool.setuptools]
 packages = ["gpu_worker"]

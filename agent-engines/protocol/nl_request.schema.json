@@ -1,0 +1,85 @@
+{
+  "$defs": {
+    "NLRequestPayload": {
+      "properties": {
+        "user_input": {
+          "title": "User Input",
+          "type": "string"
+        },
+        "fen": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fen"
+        },
+        "move_history": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Move History",
+          "type": "array"
+        },
+        "intent": {
+          "default": "unknown",
+          "title": "Intent",
+          "type": "string"
+        },
+        "complexity": {
+          "default": "intermediate",
+          "title": "Complexity",
+          "type": "string"
+        },
+        "context": {
+          "additionalProperties": true,
+          "title": "Context",
+          "type": "object"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        }
+      },
+      "required": [
+        "user_input"
+      ],
+      "title": "NLRequestPayload",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "type": {
+      "const": "nl_request",
+      "default": "nl_request",
+      "title": "Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/NLRequestPayload"
+    }
+  },
+  "required": [
+    "payload"
+  ],
+  "title": "NLRequestMessage",
+  "type": "object"
+}

@@ -1,18 +1,54 @@
 # agent-engines
 
-GPU-oriented engine infrastructure for the KnightVerse chess platform. The module provides an asyncio-based worker pool that wraps UCI-compatible engines, with first-class support for Leela Chess Zero (`lc0`), CPU fallback support for Stockfish, **Natural Language Agent interface**, **Stockfish 16.1 WASM integration**, and **intelligent resource orchestration**.
+GPU-oriented engine infrastructure for the KnightVerse chess platform with **Dynamic Autoscaling** capabilities. The module provides an asyncio-based worker pool that wraps UCI-compatible engines, with first-class support for Leela Chess Zero (`lc0`), CPU fallback support for Stockfish, **Natural Language Agent interface**, **Stockfish 16.1 WASM integration**, and **intelligent resource orchestration**.
 
 ## Overview
 
 The GPU worker subsystem is designed for long-running analysis services where neural-network inference should stay close to a dedicated GPU while requests are dispatched through a pool abstraction.
 
-**New Features:**
+**Features:**
 - 🤖 **Natural Language Agent**: Interact with chess engines using plain English
 - 🌐 **Stockfish WASM**: Browser-compatible chess engine via WebAssembly
 - 🚀 **Soroban CI/CD**: Automated blockchain contract deployment pipeline
 - ⚡ **Resource Optimizer**: Intelligent CPU/memory allocation with gas cost estimation
 - 🔄 **Deployment Pipeline**: Automated validation, testing, optimization, and rollback
 - 📊 **Performance Monitoring**: Real-time metrics and system capacity tracking
+- 🎯 **Dynamic Autoscaling**: Redis queue-based GPU worker autoscaling with Prometheus metrics
+
+## Autoscaling Features
+
+### AI-30: GPU Worker Dynamic Autoscaling Daemon ✅
+
+Automatically scales GPU worker processes based on Redis queue demand:
+
+- **Queue Monitoring**: Monitors `ai_task_queue:length` and worker GPU memory utilization
+- **Smart Scaling**: Scales up when queue > 50 tasks OR latency > 500ms
+- **Graceful Management**: Never terminates workers with active evaluations
+- **GPU Protection**: Prevents scaling beyond available VRAM limits
+- **Prometheus Integration**: Comprehensive metrics for monitoring and alerting
+
+```python
+from gpu_worker.resource_optimizer import AutoscalingConfig, AutoscalingDaemon
+
+# Configure autoscaling
+config = AutoscalingConfig(
+    min_workers=2,
+    max_workers=10,
+    scale_up_queue_threshold=50,
+    redis_host="localhost"
+)
+
+# Start autoscaling daemon
+daemon = AutoscalingDaemon(config)
+await daemon.start()
+```
+
+### Metrics Exposed
+
+- `ai_autoscaler_active_workers` - Number of active workers
+- `ai_autoscaler_queue_length` - Redis queue depth
+- `ai_autoscaler_scaling_events_total` - Scaling event counter
+- `ai_worker_graceful_shutdowns_total` - Graceful shutdown counter
 
 ```text
 Client/API
@@ -103,6 +139,93 @@ Key options:
 - `threads`: engine thread count
 - `hash_size_mb`: cache/hash allocation
 - `network_weights_path`: lc0 weights file path
+
+Runtime configuration is centralized in `gpu_worker/settings.py`. All environment variables are read, validated, and described there; see `.env.example` for the complete list. Startup fails immediately with a named variable when a value is invalid:
+
+```bash
+AGENT_WS_PORT=not-a-port python3 main.py
+# Configuration error: Invalid environment variable(s): AGENT_WS_PORT ...
+```
+
+`ENGINE_PATH` overrides engine-specific paths (`LC0_PATH`, `STOCKFISH_PATH`, `BERSERK_PATH`) when set. `MAX_CONCURRENT_ANALYSES`, `REDIS_URL`, `REDIS_POOL_SIZE`, and `KNIGHTVERSE_ANOMALY_WEBHOOK_*` are also loaded through `Settings`. So are `ENVIRONMENT`, `AGENT_ENGINE_TOKEN` and `AGENT_WS_MAX_CONCURRENT_REQUESTS`, described below.
+
+For local runs without a token, set `ENVIRONMENT=development`; the default is `production`, which requires `AGENT_ENGINE_TOKEN`.
+
+### WebSocket Protocol
+
+All WebSocket messages include an explicit `version` field. The current version is `1.0`.
+
+Inbound messages:
+
+- `analysis`
+- `nl_request`
+
+Outbound messages:
+
+- `nl_thinking`
+- `analysis_complete`
+- `nl_complete`
+- `error`
+- `nl_error`
+
+JSON Schemas live in `protocol/`. Regenerate them after changing `gpu_worker/protocol_models.py`:
+
+```bash
+python3 protocol/generate_schemas.py
+```
+
+Compatibility rules:
+
+- Clients send `version: "1.0"`; omitted versions are treated as `1.0` for legacy clients.
+- A message with any other version receives an `error` response and is not processed.
+- Versions `1.x` may add optional fields but must not remove or change existing fields.
+- Removing fields, changing field types, or changing message semantics requires major version `2.0`.
+
+### Authentication (`AGENT_ENGINE_TOKEN`)
+
+Every WebSocket client must present the shared secret from `AGENT_ENGINE_TOKEN` on the handshake, as an HTTP header:
+
+```
+Authorization: Bearer <AGENT_ENGINE_TOKEN>
+```
+
+- A connection with a missing, malformed or wrong credential is closed with code `1008` (policy violation) before any message is read. The attempt is logged with the connection id, remote address and reason, never the token.
+- The token is read only from the `Authorization` header. A token in the URL query string is ignored, so it can't leak into proxy or access logs.
+- `ENVIRONMENT` selects the mode. It defaults to `production`, where the service refuses to start without a token. With `ENVIRONMENT=development` a configured token is still enforced; only an empty token disables authentication, and a warning is logged at startup.
+- Tokens must be at least 16 characters. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+How the backend passes it: give the backend and agent-engines the same `AGENT_ENGINE_TOKEN` from your secret store, and have the backend add the header when it opens its connection. For example, with Python `websockets`:
+
+```python
+from websockets.asyncio.client import connect
+
+async with connect(
+    "ws://agent-engines:8765/",
+    additional_headers={"Authorization": f"Bearer {token}"},
+) as ws:
+    ...
+```
+
+Browsers can't set custom headers on a WebSocket, so in production the browser must go through the backend rather than connect to this port directly.
+
+### Concurrent requests per connection
+
+Each `analysis` and `nl_request` runs as its own task, so a slow analysis does not hold up faster ones sent later on the same connection. Results are sent as they finish, each tagged with its request id: `payload.request_id` on `analysis_complete`, or `request_id` on an `error` for that request. Clients must match responses by id rather than by order.
+
+`AGENT_WS_MAX_CONCURRENT_REQUESTS` (default `4`) caps the requests in flight per connection. Once the cap is reached, the server stops reading from that connection until a request finishes, which applies backpressure to the client. When a connection closes, its unfinished requests are cancelled.
+
+### Health and readiness probes
+
+Plain HTTP `GET` endpoints are served on the WebSocket port (`AGENT_WS_PORT`) and need no credential:
+
+| Path | `200` | `503` |
+|------|-------|-------|
+| `/healthz` | The process is up and serving | n/a |
+| `/readyz` | The worker pool has started and at least one engine can take work | Engines are still starting, or every worker is in error, offline or shutting down |
+
+The server binds before the engines start, so `/healthz` answers at once while `/readyz` stays `503` until the pool is ready. It goes back to `503` as soon as shutdown begins. Neither probe runs an engine analysis; they only inspect worker state.
+
+The Docker image's `HEALTHCHECK` polls `/readyz`. For Kubernetes, use `/healthz` as the liveness probe and `/readyz` as the readiness probe.
 
 ## Usage
 
@@ -396,10 +519,35 @@ Configure GitHub environments:
 - **testnet**: Requires approval for main branch deployments
 - **futurenet**: Manual trigger only
 
+## Implementation Status
+
+The following table documents the current implementation status of each major subsystem in `agent-engines`. Subsystems marked as **Reference/Simulated** are not production-functional and have tracking issues for their full implementation.
+
+| Subsystem | Status | Description | Tracking Issue |
+|-----------|--------|-------------|----------------|
+| Natural Language Agent | **Production-Real** | Intent parsing, entity extraction, and response generation fully implemented | — |
+| Stockfish WASM Bridge | **Reference/Simulated** | WASM module loading, instance creation, and analysis are simulated (no real WASM execution) | [AI-51](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1250) |
+| Soroban CI/CD Deployment Pipeline | **Reference/Simulated** | All 7 pipeline stages (validate/build/test/optimize/deploy/verify/rollback) are simulated | [AI-55](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1254) |
+| Resource Optimizer | **Production-Real** | CPU/memory allocation, tier-based resource management, gas cost estimation | — |
+| Deployment Pipeline Orchestrator | **Reference/Simulated** | Pipeline orchestration logic exists but relies on simulated deployment pipeline | [AI-55](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1254) |
+| Dynamic Autoscaling Daemon | **Production-Real** | Queue monitoring, scaling decisions, Prometheus metrics; GPU capacity now queries real NVML | [AI-46](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1245), [AI-48](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1247) |
+| Training Pipeline (PEFT Fine-tuning) | **Reference/Simulated** | HuggingFace PEFT integration not implemented; gradient update is approximated | [AI-54](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1253), [AI-53](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1252) |
+| Decentralized Orchestrator | **Reference/Simulated** | Remote dispatch returns hardcoded dummy move; no real network calls | [AI-52](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1251) |
+| Stockfish WASM Engine | **Reference/Simulated** | Full initialization and analysis simulated; no real Stockfish WASM execution | [AI-51](https://github.com/OpenKnight-Foundation/KnightVerse/issues/1250) |
+| GPU Worker Pool & UCI Bridge | **Production-Real** | Async UCI subprocess bridge, worker lifecycle, least-loaded dispatch | — |
+| Batch Analyzer | **Production-Real** | Time- and size-based request coalescing | — |
+| Bot-Farm Anomaly Detection | **Production-Real** | Passive telemetry scoring for anomaly detection | — |
+
+**Legend:**
+- **Production-Real**: Fully implemented and tested, suitable for production use
+- **Reference/Simulated**: Placeholder implementation with simulated behavior; not production-ready
+
+*This table is updated as each tracking issue is resolved. When a subsystem becomes Production-Real, its row is updated and the tracking issue link is removed.*
+
 ## Notes
 
 - The UCI bridge works with any UCI-compatible engine and only applies `setoption` calls for engine options reported during the `uci` handshake.
-- GPU monitoring gracefully degrades to empty metrics when NVML or `nvidia-smi` are unavailable.
+- GPU monitoring gracefully degrades to empty metrics when NVML or `nvidia-smi` are unavailable (fail-closed for autoscaling).
 - `BatchAnalyzer` improves throughput for bursty workloads such as review pipelines or offline game processing.
 
 ## Resource Optimization & Orchestration

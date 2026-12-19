@@ -1,5 +1,6 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { I18nProvider } from "@/i18n/provider";
 import ClientRoot from "@/components/ClientRoot";
 import { AppProvider } from "@/context/walletContext";
 import { MatchmakingProvider } from "@/context/matchmakingContext";
@@ -8,11 +9,33 @@ import { TransactionProvider } from "@/context/transactionContext";
 import { ThemeProvider } from "next-themes";
 import { BoardThemeProvider } from "@/context/ThemeContext";
 import { SoundProvider } from "@/context/SoundContext";
+import { GamePreferencesProvider } from "@/context/GamePreferencesContext";
 import { AuthProvider } from "@/context/authContext";
+import FeatureFlagBootstrap from "@/components/FeatureFlagBootstrap";
+import ServiceWorkerRegistrar from "@/components/ServiceWorkerRegistrar";
 
 export const metadata: Metadata = {
   title: "KnightVerse",
   description: "KnightVerse — Chess on Stellar",
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: [
+      { url: "/icons/icon-192x192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512x512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [
+      { url: "/icons/icon-192x192.png", sizes: "192x192", type: "image/png" },
+    ],
+  },
+  appleWebApp: {
+    capable: true,
+    title: "KnightVerse",
+    statusBarStyle: "black-translucent",
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#0d9488",
 };
 
 export default function RootLayout({
@@ -29,6 +52,7 @@ export default function RootLayout({
         >
           Skip to main content
         </a>
+        <I18nProvider>
         <ThemeProvider attribute="class" defaultTheme="dark" enableSystem disableTransitionOnChange>
           <AuthProvider>
             <AppProvider>
@@ -37,7 +61,12 @@ export default function RootLayout({
                   <TransactionProvider>
                     <BoardThemeProvider>
                       <SoundProvider>
-                        <ClientRoot>{children}</ClientRoot>
+                        <GamePreferencesProvider>
+                          <FeatureFlagBootstrap>
+                            <ServiceWorkerRegistrar />
+                            <ClientRoot>{children}</ClientRoot>
+                          </FeatureFlagBootstrap>
+                        </GamePreferencesProvider>
                       </SoundProvider>
                     </BoardThemeProvider>
                   </TransactionProvider>
@@ -46,6 +75,7 @@ export default function RootLayout({
             </AppProvider>
           </AuthProvider>
         </ThemeProvider>
+        </I18nProvider>
       </body>
     </html>
   );

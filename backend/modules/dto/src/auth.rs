@@ -17,7 +17,7 @@ pub struct RegisterRequest {
     #[schema(example = "user@example.com")]
     pub email: String,
 
-    #[validate(length(min = 8, message = "Password must be at least 8 characters"))]
+    #[validate(length(min = 10, max = 128, message = "Password must be between 10 and 128 characters"))]
     #[schema(example = "SecurePass123!")]
     pub password: String,
 }
@@ -55,6 +55,10 @@ pub struct AuthResponse {
 
     #[schema(example = "chess_master")]
     pub username: String,
+
+    /// Stellar account linked to this player, if any (FE-97).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_address: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

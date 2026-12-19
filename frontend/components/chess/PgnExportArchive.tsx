@@ -3,7 +3,9 @@
 import { useState, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/authContext";
-import { endpoints, IPFS_GATEWAY } from "@/lib/api";
+import { IPFS_GATEWAY } from "@/lib/api";
+import { apiClient } from "@/lib/api/generated";
+import { debugLog } from "@/lib/debugLogger";
 
 interface PgnArchiveResult {
   game_id: string;
@@ -45,7 +47,7 @@ export function PgnExportArchive({ gameId, pgnContent, onArchiveComplete }: PgnE
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
 
-      console.log("[PGN Export] PGN exported successfully");
+      debugLog("[PGN Export] PGN exported successfully");
     } catch (err) {
       console.error("[PGN Export] Failed to export PGN:", err);
       setError("Failed to export PGN");
@@ -61,7 +63,7 @@ export function PgnExportArchive({ gameId, pgnContent, onArchiveComplete }: PgnE
     try {
       setError(null);
       await navigator.clipboard.writeText(pgnContent);
-      console.log("[PGN Export] PGN copied to clipboard");
+      debugLog("[PGN Export] PGN copied to clipboard");
     } catch (err) {
       console.error("[PGN Export] Failed to copy PGN:", err);
       setError("Failed to copy PGN to clipboard");
@@ -81,31 +83,17 @@ export function PgnExportArchive({ gameId, pgnContent, onArchiveComplete }: PgnE
       setIsArchiving(true);
       setError(null);
 
-      const response = await fetch(endpoints.games.archivePgn(), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          game_id: gameId,
-          pgn_content: pgnContent,
-        }),
+      const data = await apiClient.archivePgn({
+        body: { game_id: gameId, pgn_content: pgnContent },
+        token: accessToken,
       });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.message || "Failed to archive PGN");
-      }
-
-      const data = await response.json();
       setArchiveResult(data.archive_result);
 
       if (onArchiveComplete) {
         onArchiveComplete(data.archive_result);
       }
 
-      console.log("[PGN Archive] PGN archived successfully:", data.archive_result);
+      debugLog("[PGN Archive] PGN archived successfully:", data.archive_result);
     } catch (err) {
       console.error("[PGN Archive] Failed to archive PGN:", err);
       setError(err instanceof Error ? err.message : "Failed to archive PGN");

@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Any
 
 from gpu_worker.anomaly import BotFarmReport
+from gpu_worker.settings import load_settings
 
 logger = logging.getLogger("KnightVerse.AnomalyLogger")
 
-# Environment-configurable webhook URL
-ANOMALY_WEBHOOK_URL = os.environ.get("KNIGHTVERSE_ANOMALY_WEBHOOK_URL", "")
-ANOMALY_WEBHOOK_TIMEOUT_S = int(os.environ.get("KNIGHTVERSE_ANOMALY_WEBHOOK_TIMEOUT_S", "10"))
+
+def webhook_settings() -> tuple[str, int]:
+    """Return webhook URL and timeout from validated startup settings."""
+
+    settings = load_settings()
+    return settings.anomaly_webhook_url, settings.anomaly_webhook_timeout_s
 
 
 def _serialize_report(report: BotFarmReport) -> dict[str, Any]:
@@ -72,7 +75,8 @@ async def send_anomaly_webhook(report: BotFarmReport) -> bool:
     importable even when aiohttp is not installed (e.g. in environments
     that only use stdout logging).
     """
-    if not ANOMALY_WEBHOOK_URL or not report.findings:
+    webhook_url, timeout_seconds = webhook_settings()
+    if not webhook_url or not report.findings:
         return True  # Nothing to send, not an error
 
     try:
@@ -87,10 +91,10 @@ async def send_anomaly_webhook(report: BotFarmReport) -> bool:
     payload = _serialize_report(report)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=ANOMALY_WEBHOOK_TIMEOUT_S)
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
-                ANOMALY_WEBHOOK_URL,
+                webhook_url,
                 json=payload,
                 headers={"Content-Type": "application/json"},
             ) as response:
@@ -103,5 +107,5 @@ async def send_anomaly_webhook(report: BotFarmReport) -> bool:
                     return False
                 return True
     except Exception:
-        logger.exception("Failed to send anomaly webhook to %s", ANOMALY_WEBHOOK_URL)
+        logger.exception("Failed to send anomaly webhook to %s", webhook_url)
         return False

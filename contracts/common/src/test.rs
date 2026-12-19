@@ -128,6 +128,11 @@ fn two_step_admin_transfer_lifecycle() {
             proposal.effective_at,
             two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
         );
+        assert_eq!(
+            proposal.expires_at,
+            two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
+                + two_step::ACCEPTANCE_WINDOW_SECS
+        );
         assert_eq!(admin::get(&env), Some(admin.clone()));
         assert_eq!(
             two_step::accept(
@@ -136,6 +141,7 @@ fn two_step_admin_transfer_lifecycle() {
                 CommonError::NoPendingAdminTransfer,
                 CommonError::InvalidAdminCandidate,
                 CommonError::TimelockNotElapsed,
+                CommonError::AdminTransferExpired,
             ),
             Err(CommonError::TimelockNotElapsed)
         );
@@ -150,12 +156,84 @@ fn two_step_admin_transfer_lifecycle() {
             CommonError::NoPendingAdminTransfer,
             CommonError::InvalidAdminCandidate,
             CommonError::TimelockNotElapsed,
+            CommonError::AdminTransferExpired,
         )
         .unwrap();
     });
     env.as_contract(&id, || {
         assert_eq!(admin::get(&env), Some(candidate));
         assert_eq!(two_step::pending(&env), None);
+    });
+}
+
+#[test]
+fn two_step_accept_within_window_succeeds() {
+    let (env, id) = harness();
+    let admin = Address::generate(&env);
+    let candidate = Address::generate(&env);
+
+    env.as_contract(&id, || {
+        admin::initialize(&env, &admin, CommonError::AlreadyInitialized);
+    });
+    env.as_contract(&id, || {
+        two_step::propose(&env, &admin, &candidate, CommonError::NotAdmin);
+    });
+
+    // Set the clock to one second before the window closes.
+    let just_before_expiry = two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
+        + two_step::ACCEPTANCE_WINDOW_SECS
+        - 1;
+    env.ledger().set_timestamp(just_before_expiry);
+
+    env.as_contract(&id, || {
+        two_step::accept(
+            &env,
+            &candidate,
+            CommonError::NoPendingAdminTransfer,
+            CommonError::InvalidAdminCandidate,
+            CommonError::TimelockNotElapsed,
+            CommonError::AdminTransferExpired,
+        )
+        .unwrap();
+        assert_eq!(admin::get(&env), Some(candidate.clone()));
+        assert_eq!(two_step::pending(&env), None);
+    });
+}
+
+#[test]
+fn two_step_accept_after_window_fails_and_clears_proposal() {
+    let (env, id) = harness();
+    let admin = Address::generate(&env);
+    let candidate = Address::generate(&env);
+
+    env.as_contract(&id, || {
+        admin::initialize(&env, &admin, CommonError::AlreadyInitialized);
+    });
+    env.as_contract(&id, || {
+        two_step::propose(&env, &admin, &candidate, CommonError::NotAdmin);
+    });
+
+    // Set the clock to exactly when the window expires.
+    let expired = two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
+        + two_step::ACCEPTANCE_WINDOW_SECS;
+    env.ledger().set_timestamp(expired);
+
+    env.as_contract(&id, || {
+        assert_eq!(
+            two_step::accept(
+                &env,
+                &candidate,
+                CommonError::NoPendingAdminTransfer,
+                CommonError::InvalidAdminCandidate,
+                CommonError::TimelockNotElapsed,
+                CommonError::AdminTransferExpired,
+            ),
+            Err(CommonError::AdminTransferExpired)
+        );
+        // Stale proposal must have been cleared.
+        assert_eq!(two_step::pending(&env), None);
+        // Admin must remain unchanged.
+        assert_eq!(admin::get(&env), Some(admin.clone()));
     });
 }
 

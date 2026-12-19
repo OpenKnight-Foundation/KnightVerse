@@ -29,4 +29,6 @@ pub enum CommonError {
     TimelockNotElapsed = 8,
     /// The accepting address is not the pending admin candidate.
     InvalidAdminCandidate = 9,
+    /// The acceptance window for the pending admin transfer has expired.
+    AdminTransferExpired = 10,
 }

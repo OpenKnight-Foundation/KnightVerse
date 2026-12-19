@@ -53,6 +53,7 @@ pub enum ContractError {
     EscrowNotFound = 12,
     /// Rescue amount exceeds the funds held in the source escrow
     RescueExceedsEscrow = 13,
+    AdminTransferExpired = 14,
 }
 
 #[contract]
@@ -380,6 +381,7 @@ impl PausableContract {
             ContractError::NoPendingAdminTransfer,
             ContractError::NotAdmin,
             ContractError::TimelockNotElapsed,
+            ContractError::AdminTransferExpired,
         )
     }
 

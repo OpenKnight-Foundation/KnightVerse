@@ -922,6 +922,65 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn test_rate_limit_window_resets_after_expiry() {
+        let Some(pool) = get_test_pool().await else {
+            eprintln!("Skipping test: Redis not available");
+            return;
+        };
+
+        // A short window (not a full real-time minute, per BE-219) so the
+        // test only needs to sleep ~2s to observe a reset.
+        let cleanup_pool = pool.clone();
+        let limiter = RedisRateLimiter::new(pool.clone(), 2, 1);
+        let peer = "127.0.0.4:12345".parse().unwrap();
+
+        let app = test::init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/test", web::get().to(mock_handler)),
+        )
+        .await;
+
+        // Exhaust the window.
+        for i in 0..2 {
+            let req = test::TestRequest::get()
+                .uri("/test")
+                .peer_addr(peer)
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 200, "Request {} should succeed", i + 1);
+        }
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr(peer)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 429, "Request over the window limit should be rejected");
+
+        // Wait past the 1s window for the Redis key to expire.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr(peer)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "Request after the window resets should succeed again"
+        );
+
+        // Clean up
+        if let Ok(mut conn) = cleanup_pool.get().await {
+            let _: Result<(), _> = redis::cmd("DEL")
+                .arg("rl:ip:127.0.0.4")
+                .query_async(&mut conn)
+                .await;
+        }
+    }
+
+    #[actix_web::test]
     async fn test_different_ips_have_independent_limits() {
         let Some(pool) = get_test_pool().await else {
             eprintln!("Skipping test: Redis not available");

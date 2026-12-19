@@ -91,6 +91,19 @@ jobs:
         working-directory: contracts
         run: cargo build --release --target wasm32-unknown-unknown
 
+      - name: Install cargo-audit and cargo-deny
+        run: |
+          cargo install cargo-audit --locked
+          cargo install cargo-deny --locked
+
+      - name: Audit contract dependencies
+        working-directory: contracts
+        run: cargo audit
+
+      - name: Check dependency policy
+        working-directory: contracts
+        run: cargo deny check
+
       # Soroban rejects uploads above the network's contract max size
       # (128 KiB on mainnet). Bump this if the network limit changes.
       - name: Check WASM sizes

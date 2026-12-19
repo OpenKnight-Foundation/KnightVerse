@@ -4,7 +4,7 @@ This directory contains the Soroban smart contracts for KnightVerse.
 
 ## Prerequisites
 - Rust & Cargo
-- Soroban CLI (`cargo install --locked soroban-cli`)
+- Stellar CLI (`stellar`)
 - Target `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`)
 
 ## Building
@@ -19,7 +19,21 @@ cargo test
 ```
 
 ## Deploying
-Use the `soroban` CLI to deploy your WASM files to testnet/futurenet.
+
+Contracts are deployed via the pinned `stellar` CLI (see `.github/workflows/soroban-deploy.yml`).
+
+Manual deploy (testnet/futurenet/local):
+
+```bash
+# one-time: create/configure an identity (no secret keys written by this script)
+stellar keys generate deployer --network testnet
+
+cd contracts
+stellar contract build
+STELLAR_ACCOUNT=deployer ./deploy_advanced.sh testnet arbiter_escrow
+```
+
+`deploy_advanced.sh` uses built-in `stellar` network configs, deploys with `--source-account`, verifies with `stellar contract info`, and records rollback metadata under `contracts/backups/`.
 
 ## Shared control conventions (`contracts/common`)
 

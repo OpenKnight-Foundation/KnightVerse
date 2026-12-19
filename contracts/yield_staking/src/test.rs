@@ -763,7 +763,10 @@ fn test_version() {
     let admin = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
     let treasury = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
     client.initialize(&admin, &treasury);
-    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
 }
 
 fn lcg(state: &mut u64) -> u64 {
@@ -773,64 +776,54 @@ fn lcg(state: &mut u64) -> u64 {
 
 #[test]
 fn property_accounting_invariants_hold() {
+    // SC-188: random stake / unstake / harvest sequences on the single-pool
+    // fixture. Principal is conserved and the pool always covers the
+    // organizer's open stake.
     for seed in 1u64..=10 {
         let mut s = seed;
         let ctx = setup();
-        ctx.client.whitelist_pool(&ctx.admin, &ctx.pool_a);
-        ctx.client.whitelist_pool(&ctx.admin, &ctx.pool_b);
-        ctx.token_admin.mint(&ctx.organizer, &1_000_000);
+        ctx.ys.whitelist_pool(&ctx.admin, &ctx.pool_id);
+        let start_org = ctx.token.balance(&ctx.organizer);
 
-        let mut total_staked: i128 = 0;
-        let mut total_unstaked: i128 = 0;
-        let mut pos_a: i128 = 0;
-        let mut pos_b: i128 = 0;
+        let mut position: Option<u64> = None;
+        let mut staked: i128 = 0;
 
-        for _ in 0..60 {
-            let action = lcg(&mut s) % 5;
+        for step in 0..60 {
+            let action = lcg(&mut s) % 3;
             let amt = ((lcg(&mut s) % 5_000) + 1) as i128;
             match action {
                 0 => {
-                    let r = ctx.client.try_stake(&ctx.organizer, &ctx.pool_a, &amt);
-                    if r.is_ok() { total_staked += amt; pos_a += amt; }
-                }
-                1 => {
-                    let w = core::cmp::min(pos_a, amt);
-                    if w > 0 {
-                        let r = ctx.client.try_unstake(&ctx.organizer, &1u64, &w);
-                        if r.is_ok() { total_unstaked += w; pos_a -= w; }
+                    if let Ok(Ok(id)) = ctx.ys.try_stake(&ctx.organizer, &ctx.pool_id, &amt) {
+                        position = Some(id);
+                        staked += amt;
                     }
                 }
-                2 => {
-                    let _ = ctx.client.try_harvest_yield(&ctx.admin, &1u64);
-                }
-                3 => {
-                    let r = ctx.client.try_stake(&ctx.organizer, &ctx.pool_b, &amt);
-                    if r.is_ok() { total_staked += amt; pos_b += amt; }
+                1 => {
+                    if let Some(id) = position {
+                        let w = core::cmp::min(staked, amt);
+                        if w > 0 && ctx.ys.try_unstake(&ctx.organizer, &id, &w).is_ok() {
+                            staked -= w;
+                        }
+                    }
                 }
                 _ => {
-                    let w = core::cmp::min(pos_b, amt);
-                    if w > 0 {
-                        let r = ctx.client.try_unstake(&ctx.organizer, &2u64, &w);
-                        if r.is_ok() { total_unstaked += w; pos_b -= w; }
+                    if let Some(id) = position {
+                        let _ = ctx.ys.try_harvest_yield(&ctx.admin, &id);
                     }
                 }
             }
 
-            let contract_bal = ctx.token_client.balance(&ctx.contract_id);
-            let pool_a_bal = ctx.pool_client.balance_of(&ctx.pool_a);
-            let pool_b_bal = ctx.pool_client.balance_of(&ctx.pool_b);
-            let escrow = ctx.client.escrow_balance(&ctx.organizer);
-            let org_bal = ctx.token_client.balance(&ctx.organizer);
-
-            // Invariant: contract-held assets + pool-held assets cover escrow.
-            assert!(contract_bal + pool_a_bal + pool_b_bal >= escrow, "seed {seed}");
-
-            // Invariant: organizer cannot withdraw more than deposited plus yield held.
-            assert!(org_bal + escrow <= 1_000_000 + pool_a_bal + pool_b_bal + contract_bal);
-            assert!(escrow >= 0);
+            let in_pool = ctx.pool.balance_of(&ctx.ys_id);
+            assert!(
+                in_pool >= staked,
+                "seed {seed} step {step}: pool under-covers stake"
+            );
+            let org = ctx.token.balance(&ctx.organizer);
+            assert_eq!(
+                org + staked,
+                start_org,
+                "seed {seed} step {step}: principal not conserved"
+            );
         }
-
-        assert!(ctx.client.escrow_balance(&ctx.organizer) >= 0);
-        assert!(total_staked >= total_unstaked);
     }
 }

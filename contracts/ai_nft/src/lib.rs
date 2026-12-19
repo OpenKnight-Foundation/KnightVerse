@@ -96,8 +96,8 @@ pub struct AINFTContract;
 #[contractimpl]
 impl AINFTContract {
     /// Contract crate version, sourced from the compiled WASM.
-    pub fn version(env: Env) -> String {
-        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
     }
 
     /// Initialize the AI NFT contract with an admin address
@@ -764,7 +764,10 @@ mod tests {
         let admin = Address::generate(&env);
         env.mock_all_auths();
         client.initialize(&admin);
-        assert_eq!(client.version(), String::from_str(&env, env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            client.version(),
+            String::from_str(&env, env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

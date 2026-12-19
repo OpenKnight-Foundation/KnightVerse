@@ -796,7 +796,10 @@ fn test_version() {
     let contract_id = env.register_contract(None, crate::GaslessRelayer);
     let client = crate::GaslessRelayerClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
-    let net = BytesN::from_array(&env, &[0u8;32]);
-    let _ = client.initialize(&admin, &net, &true);
-    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    let net = BytesN::from_array(&env, &[0u8; 32]);
+    client.initialize(&admin, &net, &true);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
 }

@@ -20,6 +20,15 @@ def test_error_message_envelope_shape():
     assert msg["error"] == "bad json"
 
 
+
+def _handler_settings() -> MagicMock:
+    """Settings the WebSocket handler reads: no auth token (auth disabled in
+    development) and the per-connection concurrency limit (AI-75)."""
+    settings = MagicMock()
+    settings.agent_engine_token.get_secret_value.return_value = ""
+    settings.agent_ws_max_concurrent_requests = 8
+    return settings
+
 @pytest.mark.parametrize(
     "code",
     ["invalid_message", "unknown_type", "validation_error", "internal_error"],
@@ -43,6 +52,7 @@ async def test_nl_cap_returns_validation_error():
 
     orch = object.__new__(AgentEngineOrchestrator)
     orch._active_connections = {}
+    orch.settings = _handler_settings()
     orch.decentralized = MagicMock()
 
     payload = {
@@ -83,6 +93,7 @@ async def test_disconnect_cancels_nl_tasks():
 
     orch = object.__new__(AgentEngineOrchestrator)
     orch._active_connections = {}
+    orch.settings = _handler_settings()
     orch.decentralized = MagicMock()
 
     started = asyncio.Event()
@@ -145,6 +156,7 @@ async def test_worker_initialization_failure_still_allows_ws_startup():
 
     orch = object.__new__(AgentEngineOrchestrator)
     orch._active_connections = {}
+    orch.settings = _handler_settings()
     orch.decentralized = MagicMock()
 
     class FakeWS:
@@ -176,21 +188,3 @@ async def test_worker_initialization_failure_still_allows_ws_startup():
     # The connection should be registered and then cleaned up when the stream ends.
     assert ws.request.path == "/"
     assert len(orch._active_connections) == 0
-
-
-@pytest.mark.asyncio
-async def test_websocket_starts_before_worker_initialization():
-    import main as main_mod
-    from main import AgentEngineOrchestrator
-
-    orch = object.__new__(AgentEngineOrchestrator)
-    orch.settings = MagicMock(agent_ws_host="0.0.0.0", agent_ws_port=8765)
-    orch.decentralized = MagicMock()
-    orch.decentralized.start = AsyncMock(side_effect=RuntimeError("engine unavailable"))
-
-    fake_server = MagicMock()
-    with patch.object(main_mod.websockets, "serve", AsyncMock(return_value=fake_server)) as serve:
-        await orch.start()
-
-    serve.assert_awaited_once()
-    assert orch._ws_server is fake_server

@@ -55,6 +55,11 @@ pub struct TitleBadgeContract;
 #[contractimpl]
 impl TitleBadgeContract {
     /// Initialize the registry with a single admin. Can only be called once.
+
+    /// Contract crate version, sourced from the compiled WASM.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
     pub fn init(env: Env, admin: Address) {
         if env.storage().instance().has(&DataKey::Admin) {
             panic_with_error!(&env, Error::AlreadyInitialized);

@@ -14,6 +14,7 @@ import {
 import { useRouter } from "next/navigation";
 import { useMatchmakingContext } from "@/context/matchmakingContext";
 import { getChessVariantById } from "@/lib/chessVariants";
+import { useSound } from "@/context/SoundContext";
 import { GameResultOverlay } from "@/components/GameResultOverlay";
 import type { GameResult } from "@/components/GameResultOverlay";
 import type { SeriesLength } from "@/lib/series";
@@ -105,6 +106,15 @@ export default function HeroChessGame({
 
   const game = gameRef.current;
 
+  // FE-110 (#1351): audible move/capture/check cues from the sound settings.
+  const { playSound } = useSound();
+  const playMoveSound = useCallback(
+    (move: { captured?: string }, isCheck: boolean) => {
+      playSound(isCheck ? "check" : move.captured != null ? "capture" : "move");
+    },
+    [playSound],
+  );
+
   const currentDisplayPosition = React.useMemo(() => {
     if (viewIndex === null) return position;
     const tempGame = new Chess();
@@ -151,11 +161,12 @@ export default function HeroChessGame({
       if (move) {
         setPosition(game.fen());
         setViewIndex(null);
+        playMoveSound(move, game.isCheck());
       }
     } catch {
       // illegal move from server — ignore
     }
-  }, [lastOpponentMove, game, gameMode]);
+  }, [lastOpponentMove, game, gameMode, playMoveSound]);
 
   useEffect(() => {
     let active = true;
@@ -189,7 +200,8 @@ export default function HeroChessGame({
             result.bestMove.length > 4
               ? result.bestMove.substring(4, 5)
               : undefined;
-          game.move({ from, to, promotion });
+          const botMove = game.move({ from, to, promotion });
+          if (botMove) playMoveSound(botMove, game.isCheck());
           setPosition(game.fen());
           setViewIndex(null);
           setHeroMoveCount((c) => c + 1);
@@ -212,6 +224,7 @@ export default function HeroChessGame({
     game,
     stockfishReady,
     isAnalyzing,
+    playMoveSound,
   ]);
 
   useEffect(() => {
@@ -250,6 +263,7 @@ export default function HeroChessGame({
         const moveResult = game.move(move);
         if (moveResult === null) return false;
 
+        playMoveSound(moveResult, game.isCheck());
         setBotAnalysis(null);
         setHeroMoveCount((c) => c + 1);
         requestAnimationFrame(() => setPosition(game.fen()));
@@ -264,7 +278,7 @@ export default function HeroChessGame({
         return false;
       }
     },
-    [game, gameMode, sendMove],
+    [game, gameMode, sendMove, playMoveSound],
   );
 
   const handleMove = useCallback(

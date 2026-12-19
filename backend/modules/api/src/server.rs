@@ -22,7 +22,7 @@ use crate::players::{
 };
 use crate::password_reset::{forgot_password, reset_password};
 use crate::auth_events::list_auth_events;
-use crate::rate_limiter::RedisRateLimiter;
+use crate::rate_limiter::{OutagePolicy, RedisRateLimiter};
 use crate::request_id::RequestIdMiddleware;
 use crate::ws::{ws_route, ConnectionStateTracker, LobbyState};
 use actix::Actor;
@@ -246,8 +246,19 @@ pub async fn main() -> std::io::Result<()> {
     let redis_url = env::var("REDIS_URL")
         .expect("REDIS_URL must be set. Refusing to start with a hardcoded fallback.");
 
+    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "production".to_string());
+    let allowed_origins = env::var("ALLOWED_ORIGINS").ok();
+
     info!("Initializing KnightVerse Backend Server");
     info!("Server address: {}", server_addr);
+    info!(
+        "CORS policy: {}",
+        match (&allowed_origins, app_env.as_str()) {
+            (Some(v), _) if !v.trim().is_empty() => "explicit ALLOWED_ORIGINS",
+            (None, "development") | (Some(_), "development") => "development localhost default",
+            _ => "deny cross-origin (ALLOWED_ORIGINS unset)",
+        }
+    );
 
     // Connect to database — dual pool (primary + optional replica)
     let db_pool = DbPool::from_env().await;
@@ -324,17 +335,21 @@ pub async fn main() -> std::io::Result<()> {
                 .allow_any_header()
                 .max_age(3600);
 
-            // Get allowed origins from environment variable, fallback to all origins in development
-            if let Ok(allowed_origins) = env::var("ALLOWED_ORIGINS") {
-                // Parse comma-separated list of allowed origins
-                let origins: Vec<&str> = allowed_origins.split(',').collect();
-                for origin in origins {
-                    cors = cors.allowed_origin(origin.trim());
+            // Fail closed in production when ALLOWED_ORIGINS is missing.
+            // In explicit development mode, default to localhost for local frontend work.
+            match env::var("ALLOWED_ORIGINS") {
+                Ok(allowed_origins) if !allowed_origins.trim().is_empty() => {
+                    for origin in allowed_origins.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        cors = cors.allowed_origin(origin);
+                    }
                 }
-                // We don't print here to avoid spamming logs on every worker start
-            } else {
-                // In development, allow all origins by default
-                cors = cors.allow_any_origin();
+                _ => {
+                    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "production".to_string());
+                    if app_env == "development" {
+                        cors = cors.allowed_origin("http://localhost:3000");
+                    }
+                    // production (or unknown) with no ALLOWED_ORIGINS: no allowed origins
+                }
             }
 
             cors
@@ -366,7 +381,7 @@ pub async fn main() -> std::io::Result<()> {
             .unwrap();
 
         // Create Redis-backed rate limiters (shared across workers via Redis)
-        let auth_redis_limiter = RedisRateLimiter::new(
+        let auth_redis_limiter = RedisRateLimiter::for_auth_routes(
             rate_limiter_pool.clone(),
             config.redis_auth_rate_limit,
             config.redis_auth_rate_limit_window,
@@ -384,16 +399,43 @@ pub async fn main() -> std::io::Result<()> {
             config.redis_ai_rate_limit_window,
         );
 
+        let json_cfg = web::JsonConfig::default()
+            .limit(64 * 1024)
+            .error_handler(|err, _req| {
+                let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": format!("Request body too large: {}", err)
+                }));
+                actix_web::error::InternalError::from_response(err, response).into()
+            });
+        let import_json_cfg = web::JsonConfig::default()
+            .limit(1024 * 1024)
+            .error_handler(|err, _req| {
+                let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": format!("Request body too large: {}", err)
+                }));
+                actix_web::error::InternalError::from_response(err, response).into()
+            });
+
         // BE-46: Redis-backed IdempotencyMiddleware for mutating financial, staking & tournament requests
         let idempotency_middleware = IdempotencyMiddleware::new(rate_limiter_pool.clone());
+
+        let mut default_headers = actix_web::middleware::DefaultHeaders::new()
+            .add(("X-Content-Type-Options", "nosniff"))
+            .add(("Referrer-Policy", "no-referrer"))
+            .add(("X-Frame-Options", "DENY"));
+        if env::var("APP_ENV").unwrap_or_else(|_| "production".to_string()) == "production" {
+            default_headers = default_headers.add((
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            ));
+        }
 
         App::new()
             .wrap(RequestIdMiddleware)
             .wrap(TracingLogger::default())
-            .wrap(actix_web::middleware::DefaultHeaders::new().add((
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
-            )))
+            .wrap(default_headers)
             // Global middleware
             .wrap(cors)
             // App data
@@ -409,6 +451,7 @@ pub async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(EnginePool::from_env()))
             // Lc0 orchestrator is process-wide and internally bounded (BE-132).
             .app_data(web::Data::new(Arc::new(Lc0Orchestrator::from_env())))
+            .app_data(json_cfg.clone())
             // Register your routes
             .route("/health", web::get().to(health))
             .route("/health/redis", web::get().to(health_redis))
@@ -423,6 +466,7 @@ pub async fn main() -> std::io::Result<()> {
             // Player routes
             .service(
                 web::scope("/v1/players")
+                    .wrap(actix_web::middleware::DefaultHeaders::new().add(("Cache-Control", "private, no-store")))
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
@@ -444,6 +488,7 @@ pub async fn main() -> std::io::Result<()> {
             // Admin audit-log routes (admin-gated inside the handlers)
             .service(
                 web::scope("/v1/admin")
+                    .wrap(actix_web::middleware::DefaultHeaders::new().add(("Cache-Control", "private, no-store")))
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
@@ -468,7 +513,11 @@ pub async fn main() -> std::io::Result<()> {
                     .service(join_game)
                     .service(make_move)
                     .service(abandon_game)
-                    .service(import_game)
+                    .service(
+                        web::resource("/import")
+                            .app_data(import_json_cfg.clone())
+                            .route(web::post().to(import_game)),
+                    )
                     .service(complete_game),
             )
             // BE-158: leaderboard (public read, Redis-cached)
@@ -704,6 +753,122 @@ pub async fn main() -> std::io::Result<()> {
     server.await
 }
 
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::*;
+    use actix_web::{test, web, App, HttpResponse};
+
+    async fn ok() -> HttpResponse { HttpResponse::Ok().json(serde_json::json!({"ok": true})) }
+
+    fn test_security_headers(app_env: &str) -> actix_web::middleware::DefaultHeaders {
+        let mut h = actix_web::middleware::DefaultHeaders::new()
+            .add(("X-Content-Type-Options", "nosniff"))
+            .add(("Referrer-Policy", "no-referrer"))
+            .add(("X-Frame-Options", "DENY"));
+        if app_env == "production" {
+            h = h.add(("Strict-Transport-Security", "max-age=31536000; includeSubDomains"));
+        }
+        h
+    }
+
+    fn test_cors(app_env: Option<&str>, allowed: Option<&str>) -> Cors {
+        let mut cors = Cors::default().allow_any_method().allow_any_header();
+        match allowed {
+            Some(v) if !v.trim().is_empty() => {
+                for origin in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cors = cors.allowed_origin(origin);
+                }
+            }
+            _ => {
+                if app_env == Some("development") {
+                    cors = cors.allowed_origin("http://localhost:3000");
+                }
+            }
+        }
+        cors
+    }
+
+    #[actix_web::test]
+    async fn security_headers_present() {
+        let app = test::init_service(
+            App::new().wrap(test_security_headers("production")).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("X-Content-Type-Options").unwrap(), "nosniff");
+        assert_eq!(resp.headers().get("Referrer-Policy").unwrap(), "no-referrer");
+        assert_eq!(resp.headers().get("X-Frame-Options").unwrap(), "DENY");
+        assert!(resp.headers().get("Strict-Transport-Security").is_some());
+    }
+
+    #[actix_web::test]
+    async fn security_headers_omit_hsts_outside_production() {
+        let app = test::init_service(
+            App::new().wrap(test_security_headers("development")).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.headers().get("Strict-Transport-Security").is_none());
+        assert_eq!(resp.headers().get("X-Content-Type-Options").unwrap(), "nosniff");
+    }
+
+    #[actix_web::test]
+    async fn cors_denies_when_unset_in_production() {
+        let app = test::init_service(
+            App::new().wrap(test_cors(Some("production"), None)).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").insert_header(("Origin", "https://evil.example")).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[actix_web::test]
+    async fn cors_allows_localhost_in_development_when_unset() {
+        let app = test::init_service(
+            App::new().wrap(test_cors(Some("development"), None)).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").insert_header(("Origin", "http://localhost:3000")).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), "http://localhost:3000");
+    }
+
+    #[actix_web::test]
+    async fn json_body_limit_returns_413() {
+        let json_cfg = web::JsonConfig::default().limit(64 * 1024).error_handler(|err, _req| {
+            let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "error": "payload_too_large",
+                "message": format!("Request body too large: {}", err)
+            }));
+            actix_web::error::InternalError::from_response(err, response).into()
+        });
+        async fn echo(_: web::Json<serde_json::Value>) -> HttpResponse { HttpResponse::Ok().finish() }
+        let app = test::init_service(App::new().app_data(json_cfg).route("/login", web::post().to(echo))).await;
+        let big = "a".repeat(70 * 1024);
+        let payload = serde_json::json!({"email":"a@b.com","password": big});
+        let req = test::TestRequest::post().uri("/login").set_json(&payload).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 413);
+    }
+
+    #[actix_web::test]
+    async fn import_route_uses_larger_limit() {
+        let import_cfg = web::JsonConfig::default().limit(1024 * 1024).error_handler(|err, _req| {
+            let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "error": "payload_too_large",
+                "message": format!("Request body too large: {}", err)
+            }));
+            actix_web::error::InternalError::from_response(err, response).into()
+        });
+        async fn echo(_: web::Json<serde_json::Value>) -> HttpResponse { HttpResponse::Ok().finish() }
+        let app = test::init_service(App::new().app_data(import_cfg).route("/import", web::post().to(echo))).await;
+        let big = "a".repeat(70 * 1024);
+        let payload = serde_json::json!({"pgn": big});
+        let req = test::TestRequest::post().uri("/import").set_json(&payload).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

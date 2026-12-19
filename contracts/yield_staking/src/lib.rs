@@ -133,6 +133,11 @@ pub struct YieldStakingContract;
 
 #[contractimpl]
 impl YieldStakingContract {
+    /// Contract crate version, sourced from the compiled WASM.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Initialize the contract with an admin (whitelists, staking, settling)
     /// and a treasury (recipient of harvested yield).
     pub fn initialize(env: Env, admin: Address, treasury: Address) -> Result<(), ContractError> {

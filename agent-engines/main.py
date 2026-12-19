@@ -46,6 +46,7 @@ from gpu_worker.deployment_pipeline import (
     DeploymentTarget
 )
 import websockets
+from websockets.exceptions import ConnectionClosed
 from websockets.asyncio.server import serve as ws_serve
 from websockets.frames import CloseCode
 from gpu_worker.rate_limiter import RateLimiter
@@ -56,6 +57,9 @@ from gpu_worker.logging_context import configure_logging, set_connection_id, set
 configure_logging(os.environ.get("LOG_FORMAT", "text"))
 
 logger = logging.getLogger("KnightVerse.AgentEngine")
+
+# Cap concurrent natural-language tasks per WebSocket connection (AI-76).
+MAX_NL_TASKS_PER_CONNECTION = int(os.environ.get("MAX_NL_TASKS_PER_CONNECTION", "3"))
 
 # Plain-HTTP probe paths served on the WebSocket port (no credential needed).
 HEALTH_PATH = "/healthz"
@@ -204,18 +208,21 @@ class AgentEngineOrchestrator:
         set_connection_id(connection_id)
         self._active_connections[connection_id] = websocket
         logger.info(f"New WebSocket connection: {connection_id} (path={path})")
+        set_connection_id(connection_id)
 
         # The semaphore is acquired *before* a task is created, so a client
         # can never have more than the limit in flight; once it is reached the
         # read loop waits, which applies backpressure to the client.
         semaphore = asyncio.Semaphore(self.settings.agent_ws_max_concurrent_requests)
         tasks: set[asyncio.Task] = set()
+        # NL requests are also counted separately so they can be capped (AI-76).
+        nl_tasks: set[asyncio.Task] = set()
 
         def _on_done(task: asyncio.Task) -> None:
             tasks.discard(task)
             semaphore.release()
 
-        async def dispatch(coro: Coroutine[Any, Any, None]) -> None:
+        async def dispatch(coro: Coroutine[Any, Any, None]) -> asyncio.Task:
             try:
                 await semaphore.acquire()
             except BaseException:
@@ -224,27 +231,60 @@ class AgentEngineOrchestrator:
             task = asyncio.create_task(coro)
             tasks.add(task)
             task.add_done_callback(_on_done)
+            return task
 
         try:
             async for message in websocket:
+                request_id = None
                 try:
                     request_data = json.loads(message)
+                    if not isinstance(request_data, dict):
+                        await websocket.send(json.dumps(error_message(
+                            "Message must be a JSON object",
+                            code="invalid_message",
+                        )))
+                        continue
+                    request_id = (
+                        (request_data.get("payload") or {}).get("request_id")
+                        if isinstance(request_data.get("payload"), dict)
+                        else request_data.get("request_id")
+                    )
                     if version_of(request_data) != PROTOCOL_VERSION:
                         await websocket.send(json.dumps(error_message(
-                            f"Unsupported protocol version: {request_data.get('version')}"
+                            f"Unsupported protocol version: {request_data.get('version')}",
+                            code="validation_error",
+                            request_id=request_id,
                         )))
                         continue
                     request_type = request_data.get("type", "analysis")
 
                     if request_type == "nl_request":
-                        nl_request = NLAnalysisRequest(**request_data["payload"])
+                        if len(nl_tasks) >= MAX_NL_TASKS_PER_CONNECTION:
+                            await websocket.send(json.dumps(error_message(
+                                f"Too many in-flight NL requests (max {MAX_NL_TASKS_PER_CONNECTION})",
+                                code="validation_error",
+                                request_id=request_id,
+                            )))
+                            continue
+                        try:
+                            nl_request = NLAnalysisRequest(**request_data["payload"])
+                        except (TypeError, ValueError, KeyError) as e:
+                            await websocket.send(json.dumps(error_message(
+                                str(e),
+                                code="validation_error",
+                                request_id=request_id,
+                            )))
+                            continue
                         request_id = nl_request.request_id
+                        set_request_id(request_id)
 
                         await websocket.send(json.dumps(thinking_message(
                             request_id, "processing", "Analyzing your request..."
                         )))
 
-                        await dispatch(self._process_nl_request(websocket, nl_request))
+                        nl_task = await dispatch(self._process_nl_request(websocket, nl_request))
+                        nl_tasks.add(nl_task)
+                        nl_task.add_done_callback(nl_tasks.discard)
 
                     elif request_type == "analysis":
                         payload = request_data["payload"]
@@ -252,11 +292,30 @@ class AgentEngineOrchestrator:
                         await dispatch(self._process_analysis_request(websocket, analysis_request))
                     else:
                         await websocket.send(json.dumps(error_message(
-                            f"Unknown request type: {request_type}"
+                            f"Unknown request type: {request_type}",
+                            code="unknown_type",
+                            request_id=request_id,
                         )))
 
-                except (json.JSONDecodeError, TypeError, ValueError, KeyError) as e:
-                    await websocket.send(json.dumps(error_message(str(e))))
+                except json.JSONDecodeError as e:
+                    await websocket.send(json.dumps(error_message(
+                        f"Invalid JSON: {e}",
+                        code="invalid_message",
+                        request_id=request_id,
+                    )))
+                except (TypeError, ValueError) as e:
+                    await websocket.send(json.dumps(error_message(
+                        str(e),
+                        code="validation_error",
+                        request_id=request_id,
+                    )))
+                except Exception as e:
+                    logger.error("Unhandled WS error on %s: %s", connection_id, e, exc_info=True)
+                    await websocket.send(json.dumps(error_message(
+                        "Internal server error",
+                        code="internal_error",
+                        request_id=request_id,
+                    )))
 
         except websockets.exceptions.ConnectionClosed:
             logger.info(f"WebSocket connection closed: {connection_id}")
@@ -267,6 +326,7 @@ class AgentEngineOrchestrator:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._active_connections.pop(connection_id, None)
+            clear_context_vars()
 
     async def _process_analysis_request(self, websocket, request: EloAnalysisRequest) -> None:
         """Run one analysis and send its result (or error) tagged with the request id."""

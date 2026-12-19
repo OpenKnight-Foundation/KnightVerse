@@ -1,6 +1,6 @@
 {
   "$defs": {
-    "NLErrorPayload": {
+    "ErrorPayload": {
       "properties": {
         "request_id": {
           "anyOf": [
@@ -14,15 +14,20 @@
           "default": null,
           "title": "Request Id"
         },
-        "error": {
-          "title": "Error",
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
           "type": "string"
         }
       },
       "required": [
-        "error"
+        "code",
+        "message"
       ],
-      "title": "NLErrorPayload",
+      "title": "ErrorPayload",
       "type": "object"
     }
   },
@@ -34,13 +39,13 @@
       "type": "string"
     },
     "type": {
-      "const": "nl_error",
-      "default": "nl_error",
+      "const": "error",
+      "default": "error",
       "title": "Type",
       "type": "string"
     },
     "payload": {
-      "$ref": "#/$defs/NLErrorPayload"
+      "$ref": "#/$defs/ErrorPayload"
     }
   },
   "required": [

@@ -306,8 +306,9 @@ async def test_failed_analysis_error_is_tagged_with_request_id() -> None:
         async with connect(ws_url(orchestrator), additional_headers=auth_headers()) as ws:
             await ws.send(analysis_message("boom"))
             reply = await recv_json(ws)
-            assert reply["request_id"] == "boom"
-            assert "engine crashed" in reply["error"]
+            assert reply["type"] == "error"
+            assert reply["payload"]["request_id"] == "boom"
+            assert "engine crashed" in reply["payload"]["message"]
             # The connection survives the failure.
             await ws.send(json.dumps({"type": "ping"}))
             assert "Unknown request type" in (await recv_json(ws))["error"]

@@ -1,4 +1,36 @@
 {
+  "$defs": {
+    "ErrorPayload": {
+      "properties": {
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "ErrorPayload",
+      "type": "object"
+    }
+  },
   "properties": {
     "version": {
       "const": "1.0",
@@ -6,27 +38,20 @@
       "title": "Version",
       "type": "string"
     },
-    "error": {
-      "title": "Error",
+    "type": {
+      "const": "error",
+      "default": "error",
+      "title": "Type",
       "type": "string"
     },
-    "request_id": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "title": "Request Id"
+    "payload": {
+      "$ref": "#/$defs/ErrorPayload"
     }
   },
   "required": [
     "version",
-    "error",
-    "request_id"
+    "type",
+    "payload"
   ],
   "title": "ErrorMessage",
   "type": "object"

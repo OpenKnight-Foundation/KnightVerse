@@ -6,6 +6,7 @@ use actix_web::{
     HttpMessage, HttpRequest, HttpResponse,
 };
 use db::DbPool;
+use deadpool_redis::Pool;
 use dto::games::{
     CompleteGameRequest, CompleteGameResponse, CreateGameRequest, ExportPgnQuery, GameStatus,
     ImportGameRequest, ImportGameResponse, JoinGameRequest, ListGamesQuery, MakeMoveRequest,
@@ -556,6 +557,7 @@ pub async fn complete_game(
     id: Path<Uuid>,
     payload: Json<CompleteGameRequest>,
     pool: web::Data<DbPool>,
+    redis_pool: web::Data<Pool>,
 ) -> HttpResponse {
     if let Err(errors) = payload.0.validate() {
         return ApiError::ValidationError(errors).error_response();
@@ -689,6 +691,11 @@ pub async fn complete_game(
             // Track game completion metric
             decrement_active_games();
             increment_game_events("completed");
+
+            // BE-216: ratings just moved, so every cached leaderboard page is
+            // stale. Best-effort — a cache miss just falls back to the
+            // database, and the TTL bounds staleness either way.
+            crate::leaderboard::invalidate_leaderboard_cache(redis_pool.get_ref()).await;
 
             // BE-135: hand the finished game to the archiver. This is a no-op
             // unless IPFS_GATEWAY / ARWEAVE_GATEWAY are configured, and it

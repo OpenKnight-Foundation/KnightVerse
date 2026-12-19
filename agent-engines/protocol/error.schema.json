@@ -9,11 +9,24 @@
     "error": {
       "title": "Error",
       "type": "string"
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Id"
     }
   },
   "required": [
     "version",
-    "error"
+    "error",
+    "request_id"
   ],
   "title": "ErrorMessage",
   "type": "object"

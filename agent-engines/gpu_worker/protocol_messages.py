@@ -43,10 +43,10 @@ def nl_complete_message(response: Mapping[str, Any]) -> dict[str, Any]:
     return NLCompleteMessage(payload=response).model_dump(mode="json")
 
 
-def error_message(error: str) -> dict[str, Any]:
+def error_message(error: str, request_id: str | None = None) -> dict[str, Any]:
     """Build the plain error server message used by main.py."""
 
-    return ErrorMessage(error=error).model_dump(mode="json")
+    return ErrorMessage(error=error, request_id=request_id).model_dump(mode="json")
 
 
 def nl_error_message(request_id: str | None, error: str) -> dict[str, Any]:

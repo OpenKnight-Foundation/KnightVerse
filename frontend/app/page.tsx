@@ -37,6 +37,7 @@ import { useMatchmakingContext } from "@/context/matchmakingContext";
 import { ChessVariantSelector } from "@/components/ChessVariantSelector";
 import { getChessVariantById } from "@/lib/chessVariants";
 import { HeroBranding } from "@/components/HeroBranding";
+import { useSound } from "@/context/SoundContext";
 import { WalletConnectModal } from "@/components/WalletConnectModal";
 import { endpoints } from "@/lib/api";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -53,6 +54,15 @@ export default function Home() {
   const [gameMode, setGameMode] = useState<"online" | "bot" | null>(null);
   const seriesLengthRef = React.useRef<SeriesLength>(1);
   const router = useRouter();
+
+  // FE-110 (#1351): audible move/capture/check cues from the sound settings.
+  const { playSound } = useSound();
+  const playMoveSound = useCallback(
+    (move: { captured?: string }, isCheck: boolean) => {
+      playSound(isCheck ? "check" : move.captured != null ? "capture" : "move");
+    },
+    [playSound],
+  );
 
   const [onlinePlayerCount, setOnlinePlayerCount] = useState<number | null>(
     null,
@@ -205,7 +215,8 @@ export default function Home() {
             result.bestMove.length > 4
               ? result.bestMove.substring(4, 5)
               : undefined;
-          game.move({ from, to, promotion });
+          const botMove = game.move({ from, to, promotion });
+          if (botMove) playMoveSound(botMove, game.isCheck());
           setPosition(game.fen());
           setViewIndex(null);
           setHeroMoveCount((c) => c + 1);
@@ -229,6 +240,7 @@ export default function Home() {
     game,
     stockfishReady,
     isAnalyzing,
+    playMoveSound,
   ]);
 
   // ─── DETECT GAME OVER for hero / bot mode ───
@@ -288,6 +300,7 @@ export default function Home() {
         });
         if (move === null) return false;
 
+        playMoveSound(move, game.isCheck());
         setBotAnalysis(null);
         setHeroMoveCount((c) => c + 1);
         requestAnimationFrame(() => setPosition(game.fen()));
@@ -303,7 +316,7 @@ export default function Home() {
         return false;
       }
     },
-    [isMyTurn, game, gameMode, sendMove, viewIndex],
+    [isMyTurn, game, gameMode, sendMove, viewIndex, playMoveSound],
   );
 
   // ─── HERO PLAY AGAIN ───

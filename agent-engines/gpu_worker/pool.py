@@ -353,6 +353,20 @@ class AutoscalingWorkerPool:
         except ValueError as e:
             logger.debug(f"Could not restore signal handlers: {e}")
 
+    def ready_worker_count(self) -> int:
+        """Number of started workers that can accept analysis work.
+
+        Cheap enough for a readiness probe: it inspects worker state only and
+        never runs an engine analysis.
+        """
+        if not self._started or self._shutdown_requested:
+            return 0
+        return sum(
+            1
+            for worker in (*self._workers, *self._maia_workers)
+            if _is_worker_assignable(worker)
+        )
+
     def get_pool_status(self) -> list[WorkerInfo]:
         """Return per-worker monitoring information."""
         return [worker.get_info() for worker in self._workers]

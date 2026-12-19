@@ -9,20 +9,60 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tracing::warn;
+
+/// Behaviour when Redis is unavailable for a rate-limit decision.
+///
+/// The policy is explicit so operators do not get an accidental default during
+/// an outage. Each decision made while Redis is unreachable is logged and
+/// counted in `rate_limiter_outage_decisions_total{policy,decision}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutagePolicy {
+    /// Allow the request through when Redis cannot be reached in time.
+    /// Prefer this for general routes where availability matters more than
+    /// strict throttling during a dependency outage.
+    FailOpen,
+    /// Reject the request with `503 Service Unavailable` when Redis cannot be
+    /// reached in time. Prefer this for auth routes where bypassing throttling
+    /// is worse than a temporary outage.
+    FailClosed,
+}
+
+impl OutagePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutagePolicy::FailOpen => "fail_open",
+            OutagePolicy::FailClosed => "fail_closed",
+        }
+    }
+}
 
 /// Redis-backed rate limiter middleware for actix-web.
 ///
 /// Tracks request counts per client IP using Redis INCR + EXPIRE.
 /// This ensures rate limit state is shared across all server workers.
 ///
-/// # Example (5 requests/min for login):
+/// # Outage policy
+///
+/// Redis outages are handled explicitly via [`OutagePolicy`]:
+/// - [`OutagePolicy::FailOpen`] allows the request and logs/counts the decision.
+/// - [`OutagePolicy::FailClosed`] rejects with `503` and logs/counts the decision.
+///
+/// The default is **fail-open** for backward-compatible general-route protection.
+/// Auth routes should opt into fail-closed with
+/// [`RedisRateLimiter::with_outage_policy`].
+///
+/// # Example (5 requests/min for login, fail-closed on Redis outage):
 /// ```ignore
 /// App::new()
 ///     .service(
 ///         web::scope("/v1/auth")
-///             .wrap(RedisRateLimiter::new(redis_pool, 5, 60))
+///             .wrap(
+///                 RedisRateLimiter::new(redis_pool, 5, 60)
+///                     .with_outage_policy(OutagePolicy::FailClosed)
+///             )
 ///             .service(login)
 ///     )
 /// ```
@@ -31,7 +71,13 @@ pub struct RedisRateLimiter {
     pool: Pool,
     requests_per_window: u64,
     window_seconds: u64,
+    outage_policy: OutagePolicy,
+    redis_timeout: Duration,
 }
+
+/// Short per-request Redis budget. Rate limiting must not block request handling
+/// indefinitely when Redis is unreachable or slow.
+const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_millis(200);
 
 impl RedisRateLimiter {
     /// Create a new `RedisRateLimiter`.
@@ -39,12 +85,56 @@ impl RedisRateLimiter {
     /// * `pool` - A `deadpool_redis::Pool` connected to the Redis instance.
     /// * `requests_per_window` - Maximum number of requests allowed within the window.
     /// * `window_seconds` - Duration of the rate limit window in seconds.
+    ///
+    /// Defaults to [`OutagePolicy::FailOpen`] (suitable for general routes).
+    /// Use [`Self::with_outage_policy`] to make outage behaviour explicit for a
+    /// specific route class (e.g. auth routes should use fail-closed).
     pub fn new(pool: Pool, requests_per_window: u64, window_seconds: u64) -> Self {
+        Self::for_general_routes(pool, requests_per_window, window_seconds)
+    }
+
+    /// General-route default: fail-open during Redis outages to preserve
+    /// availability when strict throttling is temporarily unavailable.
+    pub fn for_general_routes(pool: Pool, requests_per_window: u64, window_seconds: u64) -> Self {
         Self {
             pool,
             requests_per_window,
             window_seconds,
+            outage_policy: OutagePolicy::FailOpen,
+            redis_timeout: DEFAULT_REDIS_TIMEOUT,
         }
+    }
+
+    /// Auth-route default: fail-closed during Redis outages to avoid bypassing
+    /// brute-force / abuse protection when the limiter dependency is unavailable.
+    pub fn for_auth_routes(pool: Pool, requests_per_window: u64, window_seconds: u64) -> Self {
+        Self {
+            pool,
+            requests_per_window,
+            window_seconds,
+            outage_policy: OutagePolicy::FailClosed,
+            redis_timeout: DEFAULT_REDIS_TIMEOUT,
+        }
+    }
+
+    /// Set the outage policy used when Redis is unavailable or times out.
+    pub fn with_outage_policy(mut self, policy: OutagePolicy) -> Self {
+        self.outage_policy = policy;
+        self
+    }
+
+    /// Override the per-request Redis timeout (defaults to 200ms).
+    pub fn with_redis_timeout(mut self, timeout: Duration) -> Self {
+        self.redis_timeout = timeout;
+        self
+    }
+
+    pub fn outage_policy(&self) -> OutagePolicy {
+        self.outage_policy
+    }
+
+    pub fn redis_timeout(&self) -> Duration {
+        self.redis_timeout
     }
 }
 
@@ -69,6 +159,8 @@ where
             pool: self.pool.clone(),
             requests_per_window: self.requests_per_window,
             window_seconds: self.window_seconds,
+            outage_policy: self.outage_policy,
+            redis_timeout: self.redis_timeout,
         }))
     }
 }
@@ -78,6 +170,8 @@ pub struct RedisRateLimiterMiddleware<S> {
     pool: Pool,
     requests_per_window: u64,
     window_seconds: u64,
+    outage_policy: OutagePolicy,
+    redis_timeout: Duration,
 }
 
 impl<S, B> actix_web::dev::Service<ServiceRequest> for RedisRateLimiterMiddleware<S>
@@ -101,6 +195,8 @@ where
         let pool = self.pool.clone();
         let requests_per_window = self.requests_per_window;
         let window_seconds = self.window_seconds;
+        let outage_policy = self.outage_policy;
+        let redis_timeout = self.redis_timeout;
         let service = self.service.clone();
 
         Box::pin(async move {
@@ -112,14 +208,57 @@ where
 
             let redis_key = format!("rl:ip:{}", client_ip);
 
-            // Try to get a Redis connection
-            let mut conn = match pool.get().await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(
-                        "Redis rate limiter connection failed: {}. Allowing request.",
-                        e
-                    );
+            let outage = |reason: String| {
+                record_outage_decision(outage_policy, outage_policy == OutagePolicy::FailOpen);
+                match outage_policy {
+                    OutagePolicy::FailOpen => {
+                        warn!(
+                            policy = outage_policy.as_str(),
+                            decision = "allowed",
+                            client_ip = %client_ip,
+                            "Redis rate limiter outage: {}. Allowing request (fail-open).",
+                            reason
+                        );
+                        None
+                    }
+                    OutagePolicy::FailClosed => {
+                        warn!(
+                            policy = outage_policy.as_str(),
+                            decision = "rejected",
+                            client_ip = %client_ip,
+                            "Redis rate limiter outage: {}. Rejecting request (fail-closed).",
+                            reason
+                        );
+                        Some(HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                            "error": "Rate limiter unavailable",
+                            "message": "Rate limiting dependency is unavailable. Request rejected by fail-closed policy.",
+                            "code": "RATE_LIMITER_UNAVAILABLE"
+                        })))
+                    }
+                }
+            };
+
+            // Try to get a Redis connection (bounded by a short timeout).
+            let mut conn = match tokio::time::timeout(redis_timeout, pool.get()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    if let Some(response) = outage(format!("connection failed: {}", e)) {
+                        let (req_parts, _) = req.into_parts();
+                        return Ok(ServiceResponse::new(req_parts, response));
+                    }
+                    return service
+                        .call(req)
+                        .await
+                        .map(ServiceResponse::map_into_boxed_body);
+                }
+                Err(_) => {
+                    if let Some(response) = outage(format!(
+                        "connection timed out after {}ms",
+                        redis_timeout.as_millis()
+                    )) {
+                        let (req_parts, _) = req.into_parts();
+                        return Ok(ServiceResponse::new(req_parts, response));
+                    }
                     return service
                         .call(req)
                         .await
@@ -127,15 +266,32 @@ where
                 }
             };
 
-            // INCR the key — if it returns 1 (key was just created), set EXPIRE
-            let count: u64 = match redis::cmd("INCR")
-                .arg(&redis_key)
-                .query_async(&mut conn)
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("Redis INCR failed: {}. Allowing request.", e);
+            // INCR the key — if it returns 1 (key was just created), set EXPIRE.
+            let incr_result = tokio::time::timeout(
+                redis_timeout,
+                redis::cmd("INCR").arg(&redis_key).query_async::<_, u64>(&mut conn),
+            )
+            .await;
+            let count: u64 = match incr_result {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    if let Some(response) = outage(format!("INCR failed: {}", e)) {
+                        let (req_parts, _) = req.into_parts();
+                        return Ok(ServiceResponse::new(req_parts, response));
+                    }
+                    return service
+                        .call(req)
+                        .await
+                        .map(ServiceResponse::map_into_boxed_body);
+                }
+                Err(_) => {
+                    if let Some(response) = outage(format!(
+                        "INCR timed out after {}ms",
+                        redis_timeout.as_millis()
+                    )) {
+                        let (req_parts, _) = req.into_parts();
+                        return Ok(ServiceResponse::new(req_parts, response));
+                    }
                     return service
                         .call(req)
                         .await
@@ -144,19 +300,43 @@ where
             };
 
             if count == 1 {
-                let _: Result<(), _> = redis::cmd("EXPIRE")
-                    .arg(&redis_key)
-                    .arg(window_seconds)
-                    .query_async(&mut conn)
-                    .await;
+                let expire_result = tokio::time::timeout(
+                    redis_timeout,
+                    redis::cmd("EXPIRE")
+                        .arg(&redis_key)
+                        .arg(window_seconds)
+                        .query_async::<_, ()>(&mut conn),
+                )
+                .await;
+                match expire_result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        warn!(
+                            client_ip = %client_ip,
+                            "Redis rate limiter EXPIRE failed: {}. Continuing with counted request.",
+                            e
+                        );
+                    }
+                    Err(_) => {
+                        warn!(
+                            client_ip = %client_ip,
+                            "Redis rate limiter EXPIRE timed out after {}ms. Continuing with counted request.",
+                            redis_timeout.as_millis()
+                        );
+                    }
+                }
             }
 
-            // Get TTL for the reset header
-            let ttl: i64 = redis::cmd("TTL")
-                .arg(&redis_key)
-                .query_async(&mut conn)
-                .await
-                .unwrap_or(window_seconds as i64);
+            // Get TTL for the reset header (best-effort; do not block outage decision).
+            let ttl: i64 = match tokio::time::timeout(
+                redis_timeout,
+                redis::cmd("TTL").arg(&redis_key).query_async::<_, i64>(&mut conn),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => window_seconds as i64,
+            };
 
             // If over the limit, return 429
             if count > requests_per_window {
@@ -573,6 +753,33 @@ fn record_dropped_frame(reason: DropReason) {
     DROPPED_CLIENT_FRAMES.with_label_values(&[label]).inc();
 }
 
+/// Counts rate-limiter decisions taken while Redis was unavailable.
+///
+/// Labels:
+/// - `policy`: `fail_open` or `fail_closed`
+/// - `decision`: `allowed` or `rejected`
+pub static RATE_LIMITER_OUTAGE_DECISIONS: once_cell::sync::Lazy<prometheus::CounterVec> =
+    once_cell::sync::Lazy::new(|| {
+        let counter = prometheus::CounterVec::new(
+            prometheus::Opts::new(
+                "rate_limiter_outage_decisions_total",
+                "Rate limit decisions made while Redis was unavailable",
+            ),
+            &["policy", "decision"],
+        )
+        .expect("failed to build rate_limiter_outage_decisions_total");
+
+        let _ = crate::metrics::Metrics::registry().register(Box::new(counter.clone()));
+        counter
+    });
+
+fn record_outage_decision(policy: OutagePolicy, allowed: bool) {
+    let decision = if allowed { "allowed" } else { "rejected" };
+    RATE_LIMITER_OUTAGE_DECISIONS
+        .with_label_values(&[policy.as_str(), decision])
+        .inc();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +922,65 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn test_rate_limit_window_resets_after_expiry() {
+        let Some(pool) = get_test_pool().await else {
+            eprintln!("Skipping test: Redis not available");
+            return;
+        };
+
+        // A short window (not a full real-time minute, per BE-219) so the
+        // test only needs to sleep ~2s to observe a reset.
+        let cleanup_pool = pool.clone();
+        let limiter = RedisRateLimiter::new(pool.clone(), 2, 1);
+        let peer = "127.0.0.4:12345".parse().unwrap();
+
+        let app = test::init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/test", web::get().to(mock_handler)),
+        )
+        .await;
+
+        // Exhaust the window.
+        for i in 0..2 {
+            let req = test::TestRequest::get()
+                .uri("/test")
+                .peer_addr(peer)
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 200, "Request {} should succeed", i + 1);
+        }
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr(peer)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 429, "Request over the window limit should be rejected");
+
+        // Wait past the 1s window for the Redis key to expire.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr(peer)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "Request after the window resets should succeed again"
+        );
+
+        // Clean up
+        if let Ok(mut conn) = cleanup_pool.get().await {
+            let _: Result<(), _> = redis::cmd("DEL")
+                .arg("rl:ip:127.0.0.4")
+                .query_async(&mut conn)
+                .await;
+        }
+    }
+
+    #[actix_web::test]
     async fn test_different_ips_have_independent_limits() {
         let Some(pool) = get_test_pool().await else {
             eprintln!("Skipping test: Redis not available");
@@ -768,5 +1034,86 @@ mod tests {
                 .query_async(&mut conn)
                 .await;
         }
+    }
+
+    fn unreachable_pool() -> Pool {
+        // Port 1 is closed locally; connections fail fast, exercising the outage path
+        // without requiring a real Redis instance.
+        let cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:1");
+        cfg.create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("pool")
+    }
+
+    #[actix_web::test]
+    async fn test_outage_fail_open_allows_request_when_redis_unreachable() {
+        let limiter = RedisRateLimiter::new(unreachable_pool(), 5, 60)
+            .with_outage_policy(OutagePolicy::FailOpen)
+            .with_redis_timeout(std::time::Duration::from_millis(200));
+
+        let app = test::init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/test", web::get().to(mock_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr("127.0.0.9:12345".parse().unwrap())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "fail-open should allow request during Redis outage"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_outage_fail_closed_rejects_with_503_when_redis_unreachable() {
+        let limiter = RedisRateLimiter::new(unreachable_pool(), 5, 60)
+            .with_outage_policy(OutagePolicy::FailClosed)
+            .with_redis_timeout(std::time::Duration::from_millis(200));
+
+        let app = test::init_service(
+            App::new()
+                .wrap(limiter)
+                .route("/test", web::get().to(mock_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/test")
+            .peer_addr("127.0.0.8:12345".parse().unwrap())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            503,
+            "fail-closed should reject request during Redis outage"
+        );
+
+        let body = test::read_body(resp).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(json["code"], "RATE_LIMITER_UNAVAILABLE");
+    }
+
+    #[test]
+    fn test_outage_policy_defaults() {
+        let cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:1");
+        let pool = cfg
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("pool");
+        // General routes default to fail-open (backward compatible / availability-first).
+        let general = RedisRateLimiter::new(pool.clone(), 10, 60);
+        assert_eq!(general.outage_policy(), OutagePolicy::FailOpen);
+        let general_named = RedisRateLimiter::for_general_routes(pool.clone(), 10, 60);
+        assert_eq!(general_named.outage_policy(), OutagePolicy::FailOpen);
+
+        // Auth routes should explicitly opt into fail-closed.
+        let auth = RedisRateLimiter::new(pool.clone(), 10, 60).with_outage_policy(OutagePolicy::FailClosed);
+        assert_eq!(auth.outage_policy(), OutagePolicy::FailClosed);
+        let auth_named = RedisRateLimiter::for_auth_routes(pool, 10, 60);
+        assert_eq!(auth_named.outage_policy(), OutagePolicy::FailClosed);
     }
 }

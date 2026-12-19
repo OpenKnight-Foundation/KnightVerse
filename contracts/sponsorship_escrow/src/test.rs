@@ -1,5 +1,6 @@
 use super::*;
 use soroban_sdk::{
+    String,
     testutils::{Address as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Vec,
@@ -100,10 +101,25 @@ fn test_initialize_and_admin_controls() {
     ctx.client.unpause(&ctx.admin);
     assert!(!ctx.client.is_contract_paused());
 
-    // Transfer admin
+    // Transfer admin (two-step)
     let new_admin = Address::generate(&ctx.env);
-    ctx.client.transfer_admin(&ctx.admin, &new_admin);
+    ctx.client.propose_admin_transfer(&ctx.admin, &new_admin);
+    let pending = ctx.client.get_pending_admin_transfer().unwrap();
+    assert_eq!(pending.candidate, new_admin);
+    ctx.env.ledger().set_timestamp(ctx.env.ledger().timestamp() + ADMIN_TRANSFER_TIMELOCK_SECS);
+    ctx.client.accept_admin_transfer(&new_admin);
     assert_eq!(ctx.client.get_admin(), new_admin);
+}
+
+#[test]
+fn test_admin_transfer_cancel() {
+    let ctx = setup_test_context();
+    let new_admin = Address::generate(&ctx.env);
+    ctx.client.propose_admin_transfer(&ctx.admin, &new_admin);
+    ctx.client.cancel_admin_transfer(&ctx.admin);
+    assert!(ctx.client.get_pending_admin_transfer().is_none());
+    let next = Address::generate(&ctx.env);
+    ctx.client.propose_admin_transfer(&ctx.admin, &next);
 }
 
 #[test]
@@ -777,3 +793,4 @@ fn test_deposit_after_tournament_completed_rejected() {
     ctx.client
         .deposit_sponsorship(&tournament_id, &ctx.sponsor_b, &ctx.xlm_token, &5_000);
 }
+

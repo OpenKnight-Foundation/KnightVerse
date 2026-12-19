@@ -27,6 +27,11 @@ impl GaslessRelayer {
     /// Initialize the Gasless Meta-Transaction Relayer contract.
     ///
     /// # Parameters
+    /// Contract crate version, sourced from the compiled WASM.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// - `admin`: Governance address with administrative privileges.
     /// - `network_passphrase_hash`: SHA-256 hash of the Stellar network passphrase
     ///   (used in domain separator calculation to prevent cross-network replays).

@@ -1,15 +1,6 @@
 // src/server.rs
 
-// --- Admin audit-log handlers ---
 use crate::admin::{list_actions, record_action};
-
-// --- AI handlers: move suggestions and position analysis ---
-use crate::ai::{analyze_position, get_ai_suggestion};
-// --- Auth handlers: login, registration, token refresh, logout ---
-use crate::auth::{login, logout, logout_all, refresh, register};
-use crate::config::AppConfig;
-// --- Game lifecycle handlers ---
-
 use crate::ai::{ai_health, analyze_position, get_ai_suggestion};
 use crate::auth::{
     issue_ws_ticket, login, logout, logout_all, refresh, register, resend_verification,
@@ -17,14 +8,12 @@ use crate::auth::{
 };
 use crate::config::AppConfig;
 use service::engine_pool::EnginePool;
-
 use crate::games::{
     abandon_game, complete_game, create_game, get_game, import_game, join_game, list_games,
     make_move,
 };
 use crate::chess960::configure_routes as configure_chess960_routes;
 use crate::idempotency::IdempotencyMiddleware;
-// --- Lc0 (Leela Chess Zero) engine endpoints ---
 use crate::lc0::{lc0_analyze, lc0_health};
 use crate::leaderboard::get_leaderboard;
 use crate::players::{
@@ -33,13 +22,11 @@ use crate::players::{
 };
 use crate::password_reset::{forgot_password, reset_password};
 use crate::auth_events::list_auth_events;
-use crate::rate_limiter::RedisRateLimiter;
+use crate::rate_limiter::{OutagePolicy, RedisRateLimiter};
 use crate::request_id::RequestIdMiddleware;
-// --- WebSocket pieces: route handler, connection tracking actor, lobby actor ---
 use crate::ws::{ws_route, ConnectionStateTracker, LobbyState};
 use actix::Actor;
 use actix_cors::Cors;
-// Governor provides in-memory (per-worker) rate limiting
 use actix_governor::{Governor, GovernorConfigBuilder};
 use actix_web::{web, App, HttpResponse, HttpServer, Responder};
 use challenge::api::configure_puzzle_routes;
@@ -56,20 +43,15 @@ use std::env;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 use tracing_actix_web::TracingLogger;
-// OpenAPI / API documentation tooling
 use utoipa::OpenApi;
 use utoipa_redoc::{Redoc, Servable};
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::openapi::ApiDoc;
 
-/// Health check endpoint
-/// Lightweight liveness probe; does not touch any dependencies.
-
 /// Liveness endpoint — reports only that the process is up and serving HTTP.
 /// Dependency checks live in [`readiness`] so a flaky DB/Redis doesn't get the
 /// pod restarted, only taken out of rotation.
-
 async fn health() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({"status": "ok"}))
 }
@@ -78,6 +60,60 @@ async fn health() -> impl Responder {
 const READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Ping the primary database, failing if it errors or exceeds `timeout`.
+
+/// Fixed advisory lock key for schema migrations (arbitrary stable i64).
+const MIGRATION_ADVISORY_LOCK_KEY: i64 = 7_211_201_824;
+
+/// Acquire `pg_advisory_lock`, run SeaORM migrations, then unlock.
+/// Bounded wait: retries until the lock is free or `timeout` elapses.
+async fn run_migrations_with_advisory_lock(
+    conn: &sea_orm::DatabaseConnection,
+) -> Result<(), String> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let timeout = std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + timeout;
+    let replica_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "api".into());
+
+    loop {
+        let locked: bool = conn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_try_advisory_lock($1) AS locked",
+                [MIGRATION_ADVISORY_LOCK_KEY.into()],
+            ))
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|row| row.try_get::<bool>("", "locked").ok())
+            .unwrap_or(false);
+
+        if locked {
+            info!(%replica_id, "Acquired migration advisory lock");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out after {}s waiting for migration advisory lock (held by another replica)",
+                timeout.as_secs()
+            ));
+        }
+        info!(%replica_id, "Waiting for migration advisory lock held by another replica");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+
+    let result = Migrator::up(conn, None).await;
+    // Always release the lock
+    let _ = conn
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_unlock($1)",
+            [MIGRATION_ADVISORY_LOCK_KEY.into()],
+        ))
+        .await;
+    info!(%replica_id, "Released migration advisory lock");
+    result.map_err(|e| e.to_string())
+}
+
 async fn check_db(
     conn: &sea_orm::DatabaseConnection,
     timeout: std::time::Duration,
@@ -147,10 +183,7 @@ async fn readiness(
 }
 
 /// Redis health check endpoint
-/// Readiness-style probe: checks out a pooled connection and sends PING,
-/// reporting round-trip latency. Returns 503 if either step fails.
 async fn health_redis(redis_pool: web::Data<deadpool_redis::Pool>) -> impl Responder {
-    // Time the whole operation (pool checkout + PING)
     let start = std::time::Instant::now();
     match redis_pool.get().await {
         Ok(mut conn) => {
@@ -162,7 +195,6 @@ async fn health_redis(redis_pool: web::Data<deadpool_redis::Pool>) -> impl Respo
                     "redis": "connected",
                     "latency_ms": latency_ms
                 })),
-                // Connected, but the PING command itself failed
                 Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({
                     "status": "error",
                     "redis": "ping_failed",
@@ -170,7 +202,6 @@ async fn health_redis(redis_pool: web::Data<deadpool_redis::Pool>) -> impl Respo
                 })),
             }
         }
-        // Could not obtain a connection from the pool at all
         Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({
             "status": "error",
             "redis": "connection_failed",
@@ -180,7 +211,6 @@ async fn health_redis(redis_pool: web::Data<deadpool_redis::Pool>) -> impl Respo
 }
 
 /// Welcome endpoint
-/// Simple root route, handy for confirming the server is reachable.
 async fn greet() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({"message": "Welcome to KnightVerse API"}))
 }
@@ -194,53 +224,21 @@ async fn metrics_endpoint(pool: web::Data<DbPool>) -> impl Responder {
 }
 
 /// Main server initialization function
-/// Wires up config, logging, DB, Redis, actors and services, builds the
-/// Actix app factory with all routes/middleware, and runs the HTTP server
-/// with graceful shutdown.
 pub async fn main() -> std::io::Result<()> {
-    // Build the OpenAPI spec once; cloned into each worker's Swagger/ReDoc services
     let openapi = ApiDoc::openapi();
 
     // Load environment variables from .env file
-    // (.ok() ignores a missing file, e.g. in production where env is injected)
     dotenv().ok();
-
-    // Initialize structured logger with JSON output in release builds
-    {
-        use tracing_subscriber::EnvFilter;
-
-        // Respect RUST_LOG if set, otherwise default to "info"
-        let env_filter =
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-        let subscriber = tracing_subscriber::fmt().with_env_filter(env_filter);
-
-        // Human-friendly output while developing
-        #[cfg(debug_assertions)]
-        let subscriber = subscriber.pretty();
-
-        // Machine-parseable JSON output for release/production builds
-        #[cfg(not(debug_assertions))]
-        let subscriber = subscriber.json();
-
-        subscriber.init();
-    }
-
-    // Load configuration from environment — critical secrets have no fallbacks (BE-27)
-    let server_addr = env::var("SERVER_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    // Only validated here; the DB pool reads DATABASE_URL itself in from_env()
 
     // BE-183: tracing + optional OpenTelemetry OTLP export.
     let _telemetry_guard = crate::telemetry::init_tracing();
 
     // Load configuration from environment — critical secrets have no fallbacks (BE-27)
     let server_addr = env::var("SERVER_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-
     let _database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set in .env");
 
     // JWT: strict env — crash on missing/insecure secret
     let jwt_service = JwtService::from_env();
-    // Keep copies of the secret and expiry for building per-scope JWT middleware
     let jwt_secret = jwt_service.secret_key.clone();
     let jwt_expiration = jwt_service.expiration_time();
 
@@ -248,8 +246,19 @@ pub async fn main() -> std::io::Result<()> {
     let redis_url = env::var("REDIS_URL")
         .expect("REDIS_URL must be set. Refusing to start with a hardcoded fallback.");
 
+    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "production".to_string());
+    let allowed_origins = env::var("ALLOWED_ORIGINS").ok();
+
     info!("Initializing KnightVerse Backend Server");
     info!("Server address: {}", server_addr);
+    info!(
+        "CORS policy: {}",
+        match (&allowed_origins, app_env.as_str()) {
+            (Some(v), _) if !v.trim().is_empty() => "explicit ALLOWED_ORIGINS",
+            (None, "development") | (Some(_), "development") => "development localhost default",
+            _ => "deny cross-origin (ALLOWED_ORIGINS unset)",
+        }
+    );
 
     // Connect to database — dual pool (primary + optional replica)
     let db_pool = DbPool::from_env().await;
@@ -258,17 +267,11 @@ pub async fn main() -> std::io::Result<()> {
         db_pool.has_replica()
     );
 
-    // Run database migrations against the primary
-    eprintln!("Running database migrations...");
-    match Migrator::up(db_pool.primary(), None).await {
-        Ok(_) => eprintln!("Database migrations completed successfully"),
-        // Non-fatal: the server still starts even if migrations fail
-        Err(e) => {
-            eprintln!("Warning: Failed to run database migrations: {}", e);
-        }
-    }
+    // Run database migrations against the primary under a PostgreSQL advisory
+    // lock so concurrent replicas (rolling deploy / autoscaling) do not apply
+    // the same migration twice (BE-212).
     info!("Running database migrations");
-    Migrator::up(db_pool.primary(), None).await.map_err(|e| {
+    run_migrations_with_advisory_lock(db_pool.primary()).await.map_err(|e| {
         error!(error = %e, "Database migrations failed; refusing to start");
         std::io::Error::new(
             std::io::ErrorKind::Other,
@@ -276,7 +279,6 @@ pub async fn main() -> std::io::Result<()> {
         )
     })?;
     info!("Database migrations completed successfully");
-
 
     let db_pool = Arc::new(db_pool);
 
@@ -294,7 +296,6 @@ pub async fn main() -> std::io::Result<()> {
     crate::metrics::init_metrics();
 
     // Load AppConfig
-    // (rate-limit settings and other tunables)
     let config = AppConfig::from_env();
 
     // Initialize Matchmaking
@@ -302,28 +303,21 @@ pub async fn main() -> std::io::Result<()> {
     let redis_pool = create_redis_pool(&redis_url).expect("Failed to create Redis pool");
 
     // Optional: test connection
-    // A failure only logs a warning; startup continues
     if let Err(e) = test_redis_connection(&redis_pool).await {
         warn!("Warning: Redis connection test failed: {}", e);
     }
 
-    // Separate clone of the pool for the Redis-backed rate limiters / idempotency
     let rate_limiter_pool = redis_pool.clone();
     let matchmaking_service = MatchmakingService::new(redis_pool.clone());
 
     // Initialize Puzzle Validation Service
-    // Uses the JWT secret (e.g. to sign/verify puzzle tokens)
     let puzzle_service = Arc::new(PuzzleValidationService::new(jwt_secret.clone()));
 
     info!("Starting HTTP server on {}", server_addr);
 
     // Define the app factory closure
-    // Actix calls this once per worker thread, so every shared resource is
-    // cloned inside it (cheap: Arc / handle clones).
-
     // Cloned before `app_factory` takes ownership of `db_pool` (BE-199 purge job).
     let purge_pool = (*db_pool).clone();
-
     let app_factory = move || {
         let db_pool = db_pool.clone();
         let jwt_service = jwt_service.clone();
@@ -339,27 +333,29 @@ pub async fn main() -> std::io::Result<()> {
             let mut cors = Cors::default()
                 .allow_any_method()
                 .allow_any_header()
-                .max_age(3600); // browsers may cache preflight results for 1 hour
+                .max_age(3600);
 
-            // Get allowed origins from environment variable, fallback to all origins in development
-            if let Ok(allowed_origins) = env::var("ALLOWED_ORIGINS") {
-                // Parse comma-separated list of allowed origins
-                let origins: Vec<&str> = allowed_origins.split(',').collect();
-                for origin in origins {
-                    cors = cors.allowed_origin(origin.trim());
+            // Fail closed in production when ALLOWED_ORIGINS is missing.
+            // In explicit development mode, default to localhost for local frontend work.
+            match env::var("ALLOWED_ORIGINS") {
+                Ok(allowed_origins) if !allowed_origins.trim().is_empty() => {
+                    for origin in allowed_origins.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        cors = cors.allowed_origin(origin);
+                    }
                 }
-                // We don't print here to avoid spamming logs on every worker start
-            } else {
-                // In development, allow all origins by default
-                // NOTE: if ALLOWED_ORIGINS is unset in production, this is wide open
-                cors = cors.allow_any_origin();
+                _ => {
+                    let app_env = env::var("APP_ENV").unwrap_or_else(|_| "production".to_string());
+                    if app_env == "development" {
+                        cors = cors.allowed_origin("http://localhost:3000");
+                    }
+                    // production (or unknown) with no ALLOWED_ORIGINS: no allowed origins
+                }
             }
 
             cors
         };
 
         // Configure Governor for Auth (Strict per-second burst protection)
-        // Per-IP, in-memory limiter; emits rate-limit headers on responses
         let auth_governor_conf = GovernorConfigBuilder::default()
             .per_second(config.auth_rate_limit_per_sec)
             .burst_size(config.auth_rate_limit_burst)
@@ -385,8 +381,7 @@ pub async fn main() -> std::io::Result<()> {
             .unwrap();
 
         // Create Redis-backed rate limiters (shared across workers via Redis)
-        // Unlike Governor, these limit across all workers/instances using a time window
-        let auth_redis_limiter = RedisRateLimiter::new(
+        let auth_redis_limiter = RedisRateLimiter::for_auth_routes(
             rate_limiter_pool.clone(),
             config.redis_auth_rate_limit,
             config.redis_auth_rate_limit_window,
@@ -404,28 +399,46 @@ pub async fn main() -> std::io::Result<()> {
             config.redis_ai_rate_limit_window,
         );
 
-        // BE-46: Redis-backed IdempotencyMiddleware for mutating financial, staking & tournament requests
-        // NOTE: currently constructed but not `.wrap()`ed on any scope below
-        // (underscore prefix silences the unused warning).
-        let _idempotency_middleware = IdempotencyMiddleware::new(rate_limiter_pool.clone());
+        let json_cfg = web::JsonConfig::default()
+            .limit(64 * 1024)
+            .error_handler(|err, _req| {
+                let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": format!("Request body too large: {}", err)
+                }));
+                actix_web::error::InternalError::from_response(err, response).into()
+            });
+        let import_json_cfg = web::JsonConfig::default()
+            .limit(1024 * 1024)
+            .error_handler(|err, _req| {
+                let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                    "error": "payload_too_large",
+                    "message": format!("Request body too large: {}", err)
+                }));
+                actix_web::error::InternalError::from_response(err, response).into()
+            });
 
+        // BE-46: Redis-backed IdempotencyMiddleware for mutating financial, staking & tournament requests
         let idempotency_middleware = IdempotencyMiddleware::new(rate_limiter_pool.clone());
 
-        App::new()
-            // Tags each request with an ID for log correlation
-            .wrap(RequestIdMiddleware)
-            // Structured per-request tracing/logging
-            .wrap(TracingLogger::default())
-            // Tell browsers to use HTTPS only for one year (incl. subdomains)
-            .wrap(actix_web::middleware::DefaultHeaders::new().add((
+        let mut default_headers = actix_web::middleware::DefaultHeaders::new()
+            .add(("X-Content-Type-Options", "nosniff"))
+            .add(("Referrer-Policy", "no-referrer"))
+            .add(("X-Frame-Options", "DENY"));
+        if env::var("APP_ENV").unwrap_or_else(|_| "production".to_string()) == "production" {
+            default_headers = default_headers.add((
                 "Strict-Transport-Security",
                 "max-age=31536000; includeSubDomains",
-            )))
+            ));
+        }
+
+        App::new()
+            .wrap(RequestIdMiddleware)
+            .wrap(TracingLogger::default())
+            .wrap(default_headers)
             // Global middleware
-            // (wrapped last, so CORS runs outermost and handles preflights first)
             .wrap(cors)
             // App data
-            // Shared state injected into handlers via web::Data<T>
             .app_data(web::Data::from(db_pool.clone()))
             .app_data(web::Data::new(redis_pool.clone()))
             .app_data(web::Data::new(jwt_service.clone()))
@@ -437,10 +450,9 @@ pub async fn main() -> std::io::Result<()> {
             // BE-137: bounded admission control in front of the engine.
             .app_data(web::Data::new(EnginePool::from_env()))
             // Lc0 orchestrator is process-wide and internally bounded (BE-132).
-            // NOTE: built inside the factory, so each worker gets its own instance.
             .app_data(web::Data::new(Arc::new(Lc0Orchestrator::from_env())))
+            .app_data(json_cfg.clone())
             // Register your routes
-            // Unauthenticated utility endpoints
             .route("/health", web::get().to(health))
             .route("/health/redis", web::get().to(health_redis))
             .route("/health/ready", web::get().to(readiness))
@@ -452,13 +464,13 @@ pub async fn main() -> std::io::Result<()> {
             // because it lived in the `knightverse-core` shell crate.
             .configure(configure_chess960_routes)
             // Player routes
-            // JWT-protected; also hosts wallet-linking endpoints
             .service(
                 web::scope("/v1/players")
+                    .wrap(actix_web::middleware::DefaultHeaders::new().add(("Cache-Control", "private, no-store")))
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
-                        Some(redis_pool.clone()), // Redis used e.g. for token revocation checks
+                        Some(redis_pool.clone()),
                     ))
                     .service(export_player_data)
                         .service(search_players)
@@ -474,9 +486,9 @@ pub async fn main() -> std::io::Result<()> {
                     .service(delete_player),
             )
             // Admin audit-log routes (admin-gated inside the handlers)
-            // JWT only proves identity here; the admin role check is in each handler
             .service(
                 web::scope("/v1/admin")
+                    .wrap(actix_web::middleware::DefaultHeaders::new().add(("Cache-Control", "private, no-store")))
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
@@ -486,8 +498,6 @@ pub async fn main() -> std::io::Result<()> {
                     .service(record_action),
             )
             // Game routes
-            // Middleware layers: Governor (per-IP burst) -> Redis limiter (global window) -> JWT auth
-            // (Actix applies the last-added `.wrap` first, so JWT runs before the limiters)
             .service(
                 web::scope("/v1/games")
                     .wrap(Governor::new(&game_governor_conf))
@@ -503,13 +513,16 @@ pub async fn main() -> std::io::Result<()> {
                     .service(join_game)
                     .service(make_move)
                     .service(abandon_game)
-                    .service(import_game)
+                    .service(
+                        web::resource("/import")
+                            .app_data(import_json_cfg.clone())
+                            .route(web::post().to(import_game)),
+                    )
                     .service(complete_game),
             )
             // BE-158: leaderboard (public read, Redis-cached)
             .service(web::scope("/v1/leaderboard").service(get_leaderboard))
             // Auth routes
-            // Public (no JWT) but strictly rate limited to deter brute-force attempts
             .service(
                 web::scope("/v1/auth")
                     .wrap(Governor::new(&auth_governor_conf))
@@ -521,26 +534,6 @@ pub async fn main() -> std::io::Result<()> {
                     .service(refresh)
                     .service(issue_ws_ticket)
                     .service(logout)
-                    .service(logout_all),
-            )
-            // Same auth handlers mounted under the /api/v1 prefix (alias for API versioning consistency)
-            .service(
-                web::scope("/api/v1/auth")
-                    .wrap(Governor::new(&auth_governor_conf))
-                    .wrap(auth_redis_limiter)
-                    .service(login)
-                    .service(register)
-                    .service(refresh)
-                    .service(logout)
-                    .service(logout_all),
-            )
-            // Tournament routes (with Idempotency protection)
-            // NOTE: placeholder handler returning a canned success; idempotency
-            // middleware is not actually attached yet.
-            .service(
-                web::scope("/v1/tournaments")
-                    .wrap(idempotency_middleware.clone())
-
                     .service(logout_all)
                     .service(forgot_password)
                     .service(reset_password)
@@ -577,26 +570,6 @@ pub async fn main() -> std::io::Result<()> {
             // for clients already using that route shape.
             .service(
                 web::scope("/v1/tournaments")
-
-                    .wrap(JwtAuthMiddleware::new_with_redis(
-                        jwt_secret.clone(),
-                        jwt_expiration,
-                        Some(redis_pool.clone()),
-                    ))
-                    // BE-135: Swiss round generation, previously unreachable
-                    // because nothing depended on the `pairing` crate.
-                    .route("", web::get().to(crate::tournaments::list_tournaments))
-                    .route("", web::post().to(crate::tournaments::create_tournament))
-                    .route("/{id}/pairings", web::post().to(crate::pairings::build_pairing_round))
-                    .route(
-                        "/{id}/register",
-                        web::post().to(crate::tournaments::register_for_tournament),
-                    ),
-            )
-            // Canonical v1 tournament routes. Keep the /api/v1 aliases above
-            // for clients already using that route shape.
-            .service(
-                web::scope("/v1/tournaments")
                     .wrap(JwtAuthMiddleware::new_with_redis(
                         jwt_secret.clone(),
                         jwt_expiration,
@@ -611,7 +584,6 @@ pub async fn main() -> std::io::Result<()> {
                     ),
             )
             // Escrow routes (with Idempotency protection)
-            // NOTE: stub — echoes the action name and always reports success
             .service(
                 web::scope("/v1/escrow")
                     .wrap(idempotency_middleware.clone())
@@ -632,7 +604,6 @@ pub async fn main() -> std::io::Result<()> {
                     ),
             )
             // Staking routes (with Idempotency protection)
-            // NOTE: stub — same canned-success behavior as escrow
             .service(
                 web::scope("/v1/staking")
                     .wrap(idempotency_middleware.clone())
@@ -653,15 +624,8 @@ pub async fn main() -> std::io::Result<()> {
                     ),
             )
             // WebSocket routes
-            // Live game connection; no JWT middleware on the scope, so any
-            // authentication must happen inside `ws_route`
             .service(web::scope("/v1/ws").route("/game/{game_id}", web::get().to(ws_route)))
-            // Matchmaking routes
-            // Routes are defined in the matchmaking crate and mounted under /v1
-            .service(web::scope("/v1").configure(matchmaking::routes::config))
-
             // AI routes
-            // JWT-protected: move suggestions, position analysis, Lc0 engine access
             .service(
                 web::scope("/v1/ai")
                     .wrap(Governor::new(&ai_governor_conf))
@@ -693,7 +657,6 @@ pub async fn main() -> std::io::Result<()> {
                     .configure(st_core::endpoint::configure),
             )
             // Swagger UI integration
-            // Interactive docs at /api/docs/, spec served at /api/docs/openapi.json
             .service(
                 SwaggerUi::new("/api/docs/{_:.*}")
                     .url("/api/docs/openapi.json", openapi.clone())
@@ -702,7 +665,6 @@ pub async fn main() -> std::io::Result<()> {
             // ReDoc integration (alternative documentation UI)
             .service(Redoc::with_url("/api/redoc", openapi.clone()))
             // WebSocket documentation as static HTML
-            // (actually served as text/markdown, despite the comment above)
             .route(
                 "/api/docs/websocket",
                 web::get().to(|| async {
@@ -713,8 +675,6 @@ pub async fn main() -> std::io::Result<()> {
             )
     };
 
-    // Bind the listener; `?` propagates any bind error (e.g. port in use)
-    let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
     // BE-199: purge expired refresh, verification and reset tokens on startup
     // then every hour so stale rows don't accumulate indefinitely.
     {
@@ -750,8 +710,6 @@ pub async fn main() -> std::io::Result<()> {
 
         let mut http_server = HttpServer::new(app_factory).bind(&server_addr)?;
 
-
-    // Optional override of the worker thread count (defaults to number of CPU cores)
     if let Ok(workers_str) = env::var("WORKERS") {
         if let Ok(workers) = workers_str.parse::<usize>() {
             info!("Setting worker count to {}", workers);
@@ -763,10 +721,8 @@ pub async fn main() -> std::io::Result<()> {
     // stop(true) waits for in-flight requests and drains the worker thread pool
     // so active WebSocket connections and DB transactions can complete cleanly.
     let server = http_server.run();
-    // Handle lets the signal task stop the server while `server` is awaited below
     let server_handle = server.handle();
 
-    // Background task that waits for a shutdown signal, then stops the server
     actix_web::rt::spawn(async move {
         #[cfg(unix)]
         {
@@ -775,7 +731,6 @@ pub async fn main() -> std::io::Result<()> {
                 signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
             let mut sigint =
                 signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-            // Whichever signal arrives first triggers shutdown
             tokio::select! {
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM; initiating graceful shutdown");
@@ -785,7 +740,6 @@ pub async fn main() -> std::io::Result<()> {
                 }
             }
         }
-        // Windows / non-Unix: only Ctrl+C is available
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
@@ -796,10 +750,125 @@ pub async fn main() -> std::io::Result<()> {
         info!("Server stopped gracefully");
     });
 
-    // Block until the server has fully stopped
     server.await
 }
 
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::*;
+    use actix_web::{test, web, App, HttpResponse};
+
+    async fn ok() -> HttpResponse { HttpResponse::Ok().json(serde_json::json!({"ok": true})) }
+
+    fn test_security_headers(app_env: &str) -> actix_web::middleware::DefaultHeaders {
+        let mut h = actix_web::middleware::DefaultHeaders::new()
+            .add(("X-Content-Type-Options", "nosniff"))
+            .add(("Referrer-Policy", "no-referrer"))
+            .add(("X-Frame-Options", "DENY"));
+        if app_env == "production" {
+            h = h.add(("Strict-Transport-Security", "max-age=31536000; includeSubDomains"));
+        }
+        h
+    }
+
+    fn test_cors(app_env: Option<&str>, allowed: Option<&str>) -> Cors {
+        let mut cors = Cors::default().allow_any_method().allow_any_header();
+        match allowed {
+            Some(v) if !v.trim().is_empty() => {
+                for origin in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cors = cors.allowed_origin(origin);
+                }
+            }
+            _ => {
+                if app_env == Some("development") {
+                    cors = cors.allowed_origin("http://localhost:3000");
+                }
+            }
+        }
+        cors
+    }
+
+    #[actix_web::test]
+    async fn security_headers_present() {
+        let app = test::init_service(
+            App::new().wrap(test_security_headers("production")).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("X-Content-Type-Options").unwrap(), "nosniff");
+        assert_eq!(resp.headers().get("Referrer-Policy").unwrap(), "no-referrer");
+        assert_eq!(resp.headers().get("X-Frame-Options").unwrap(), "DENY");
+        assert!(resp.headers().get("Strict-Transport-Security").is_some());
+    }
+
+    #[actix_web::test]
+    async fn security_headers_omit_hsts_outside_production() {
+        let app = test::init_service(
+            App::new().wrap(test_security_headers("development")).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.headers().get("Strict-Transport-Security").is_none());
+        assert_eq!(resp.headers().get("X-Content-Type-Options").unwrap(), "nosniff");
+    }
+
+    #[actix_web::test]
+    async fn cors_denies_when_unset_in_production() {
+        let app = test::init_service(
+            App::new().wrap(test_cors(Some("production"), None)).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").insert_header(("Origin", "https://evil.example")).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[actix_web::test]
+    async fn cors_allows_localhost_in_development_when_unset() {
+        let app = test::init_service(
+            App::new().wrap(test_cors(Some("development"), None)).route("/health", web::get().to(ok))
+        ).await;
+        let req = test::TestRequest::get().uri("/health").insert_header(("Origin", "http://localhost:3000")).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), "http://localhost:3000");
+    }
+
+    #[actix_web::test]
+    async fn json_body_limit_returns_413() {
+        let json_cfg = web::JsonConfig::default().limit(64 * 1024).error_handler(|err, _req| {
+            let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "error": "payload_too_large",
+                "message": format!("Request body too large: {}", err)
+            }));
+            actix_web::error::InternalError::from_response(err, response).into()
+        });
+        async fn echo(_: web::Json<serde_json::Value>) -> HttpResponse { HttpResponse::Ok().finish() }
+        let app = test::init_service(App::new().app_data(json_cfg).route("/login", web::post().to(echo))).await;
+        let big = "a".repeat(70 * 1024);
+        let payload = serde_json::json!({"email":"a@b.com","password": big});
+        let req = test::TestRequest::post().uri("/login").set_json(&payload).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 413);
+    }
+
+    #[actix_web::test]
+    async fn import_route_uses_larger_limit() {
+        let import_cfg = web::JsonConfig::default().limit(1024 * 1024).error_handler(|err, _req| {
+            let response = HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "error": "payload_too_large",
+                "message": format!("Request body too large: {}", err)
+            }));
+            actix_web::error::InternalError::from_response(err, response).into()
+        });
+        async fn echo(_: web::Json<serde_json::Value>) -> HttpResponse { HttpResponse::Ok().finish() }
+        let app = test::init_service(App::new().app_data(import_cfg).route("/import", web::post().to(echo))).await;
+        let big = "a".repeat(70 * 1024);
+        let payload = serde_json::json!({"pgn": big});
+        let req = test::TestRequest::post().uri("/import").set_json(&payload).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,4 +987,3 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
-

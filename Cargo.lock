@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "emergency_circuit_breaker",
  "soroban-sdk",
+ "upgrade_timelock",
 ]
 
 [[package]]
@@ -439,6 +440,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "soroban-sdk",
+ "upgrade_timelock",
 ]
 
 [[package]]
@@ -517,14 +519,6 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "emergency_circuit_breaker",
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-=======
->>>>>>> 5a02c90040abc29fc279b25bc44388a542015a5f
-=======
->>>>>>> 9df5c231b175040dc761dfddb915e1599cf2161e
  "rand",
  "soroban-sdk",
 ]
@@ -534,15 +528,9 @@ name = "gasless_relayer"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
-<<<<<<< HEAD
-<<<<<<< HEAD
->>>>>>> 5f6dda2c9c4229300622fcf92233996a143898b8
-=======
->>>>>>> 5a02c90040abc29fc279b25bc44388a542015a5f
-=======
->>>>>>> 9df5c231b175040dc761dfddb915e1599cf2161e
  "rand",
  "soroban-sdk",
+ "upgrade_timelock",
 ]
 
 [[package]]
@@ -1364,6 +1352,7 @@ dependencies = [
  "common",
  "emergency_circuit_breaker",
  "soroban-sdk",
+ "upgrade_timelock",
 ]
 
 [[package]]
@@ -1484,6 +1473,13 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "upgrade_timelock"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
 
 [[package]]
 name = "version_check"

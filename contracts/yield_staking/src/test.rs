@@ -753,3 +753,84 @@ fn env_register_token(env: &Env) -> Address {
     let issuer = Address::generate(env);
     env.register_stellar_asset_contract_v2(issuer).address()
 }
+
+#[test]
+fn test_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register_contract(None, crate::YieldStakingContract);
+    let client = crate::YieldStakingContractClient::new(&env, &id);
+    let admin = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    let treasury = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    client.initialize(&admin, &treasury);
+    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
+}
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    *state
+}
+
+#[test]
+fn property_accounting_invariants_hold() {
+    for seed in 1u64..=10 {
+        let mut s = seed;
+        let ctx = setup();
+        ctx.client.whitelist_pool(&ctx.admin, &ctx.pool_a);
+        ctx.client.whitelist_pool(&ctx.admin, &ctx.pool_b);
+        ctx.token_admin.mint(&ctx.organizer, &1_000_000);
+
+        let mut total_staked: i128 = 0;
+        let mut total_unstaked: i128 = 0;
+        let mut pos_a: i128 = 0;
+        let mut pos_b: i128 = 0;
+
+        for _ in 0..60 {
+            let action = lcg(&mut s) % 5;
+            let amt = ((lcg(&mut s) % 5_000) + 1) as i128;
+            match action {
+                0 => {
+                    let r = ctx.client.try_stake(&ctx.organizer, &ctx.pool_a, &amt);
+                    if r.is_ok() { total_staked += amt; pos_a += amt; }
+                }
+                1 => {
+                    let w = core::cmp::min(pos_a, amt);
+                    if w > 0 {
+                        let r = ctx.client.try_unstake(&ctx.organizer, &1u64, &w);
+                        if r.is_ok() { total_unstaked += w; pos_a -= w; }
+                    }
+                }
+                2 => {
+                    let _ = ctx.client.try_harvest_yield(&ctx.admin, &1u64);
+                }
+                3 => {
+                    let r = ctx.client.try_stake(&ctx.organizer, &ctx.pool_b, &amt);
+                    if r.is_ok() { total_staked += amt; pos_b += amt; }
+                }
+                _ => {
+                    let w = core::cmp::min(pos_b, amt);
+                    if w > 0 {
+                        let r = ctx.client.try_unstake(&ctx.organizer, &2u64, &w);
+                        if r.is_ok() { total_unstaked += w; pos_b -= w; }
+                    }
+                }
+            }
+
+            let contract_bal = ctx.token_client.balance(&ctx.contract_id);
+            let pool_a_bal = ctx.pool_client.balance_of(&ctx.pool_a);
+            let pool_b_bal = ctx.pool_client.balance_of(&ctx.pool_b);
+            let escrow = ctx.client.escrow_balance(&ctx.organizer);
+            let org_bal = ctx.token_client.balance(&ctx.organizer);
+
+            // Invariant: contract-held assets + pool-held assets cover escrow.
+            assert!(contract_bal + pool_a_bal + pool_b_bal >= escrow, "seed {seed}");
+
+            // Invariant: organizer cannot withdraw more than deposited plus yield held.
+            assert!(org_bal + escrow <= 1_000_000 + pool_a_bal + pool_b_bal + contract_bal);
+            assert!(escrow >= 0);
+        }
+
+        assert!(ctx.client.escrow_balance(&ctx.organizer) >= 0);
+        assert!(total_staked >= total_unstaked);
+    }
+}

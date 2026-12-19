@@ -81,6 +81,13 @@ class NLCompletePayload(BaseModel):
 class NLErrorPayload(BaseModel):
     request_id: str | None = None
     error: str
+    code: str | None = None
+
+
+class ErrorPayload(BaseModel):
+    request_id: str | None = None
+    code: str
+    message: str
 
 
 class Versioned(BaseModel):
@@ -117,9 +124,10 @@ class NLCompleteMessage(Versioned):
 
 
 class ErrorMessage(Versioned):
-    error: str
+    type: Literal["error"] = "error"
+    payload: ErrorPayload
 
 
 class NLErrorMessage(Versioned):
-    type: Literal["nl_error"] = "nl_error"
-    payload: NLErrorPayload
+    type: Literal["error"] = "error"
+    payload: ErrorPayload

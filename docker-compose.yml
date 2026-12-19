@@ -141,15 +141,22 @@ services:
       STOCKFISH_PATH: "/usr/games/stockfish"
       STOCKFISH_THREADS: "${STOCKFISH_THREADS:-2}"
       STOCKFISH_HASH_MB: "${STOCKFISH_HASH_MB:-256}"
+      # Clients must send "Authorization: Bearer $AGENT_ENGINE_TOKEN" on the
+      # WebSocket handshake. Authentication is mandatory when
+      # ENVIRONMENT=production; in development it is skipped only if no token
+      # is set.
+      ENVIRONMENT: "${ENVIRONMENT:-development}"
+      AGENT_ENGINE_TOKEN: "${AGENT_ENGINE_TOKEN:-}"
+      AGENT_WS_MAX_CONCURRENT_REQUESTS: "${AGENT_WS_MAX_CONCURRENT_REQUESTS:-4}"
     ports:
       - "8765:8765"
     depends_on:
       redis:
         condition: service_healthy
     healthcheck:
-      # The service speaks WebSocket, not HTTP; verify the listener accepts TCP
-      # connections on its bound port.
-      test: ["CMD-SHELL", "python -c \"import socket; socket.create_connection(('127.0.0.1',8765),timeout=2).close()\""]
+      # /readyz is plain HTTP on the WebSocket port: 200 once the worker pool
+      # has a ready engine, 503 before that. No credential is needed.
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/readyz', timeout=3)\""]
       interval: 10s
       timeout: 5s
       retries: 6

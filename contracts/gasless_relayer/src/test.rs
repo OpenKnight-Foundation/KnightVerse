@@ -788,3 +788,15 @@ fn test_double_initialize_rejected() {
         .try_initialize(&new_admin, &ctx.network_hash, &true);
     assert_eq!(res.unwrap_err().unwrap(), RelayerError::AlreadyInitialized);
 }
+
+#[test]
+fn test_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, crate::GaslessRelayer);
+    let client = crate::GaslessRelayerClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let net = BytesN::from_array(&env, &[0u8;32]);
+    let _ = client.initialize(&admin, &net, &true);
+    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
+}

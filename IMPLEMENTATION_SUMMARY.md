@@ -6,10 +6,12 @@ This document summarizes the implementation of the requested AI/Infra features f
 
 ---
 
-## ✅ 1. Natural Language Agent Interface
+## 🧪 1. Natural Language Agent Interface (Experimental)
 
 ### Overview
 A conversational interface that allows users to interact with chess engines using plain English, providing intelligent analysis, suggestions, and explanations.
+
+> **Status:** Experimental / not integrated. The Natural Language Agent is a prototype implementation with unit tests, but it is **not** yet wired into user-facing flows or production serving paths. Treat it as a standalone experiment, not as a production-ready or fully integrated feature.
 
 ### Files Created
 
@@ -374,7 +376,7 @@ pytest --cov=gpu_worker --cov-report=html
 - ✅ Mocked external dependencies
 
 ### Integration
-- ✅ Fully integrated with existing codebase
+- 🧪 Experimental; not fully integrated with existing codebase (AI subsystem is prototype-only)
 - ✅ Compatible with cargo test (Rust backend)
 - ✅ Compatible with pytest (Python agents)
 - ✅ Frontend components ready for npm

@@ -1,5 +1,9 @@
 use actix_web::HttpResponse;
 use once_cell::sync::{Lazy, OnceCell};
+use prometheus::{
+    CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, Opts, Registry, TextEncoder,
+};
+use std::sync::Arc;
 
 /// Global metrics registry
 static REGISTRY: Lazy<Registry> = Lazy::new(|| Registry::new());
@@ -17,6 +21,14 @@ pub struct Metrics {
 
     /// Number of active WebSocket connections
     pub ws_connections: Gauge,
+    /// Open WebSocket connections by role: player | spectator
+    pub ws_connections_by_role: GaugeVec,
+    /// Inbound WS messages by fixed message type label
+    pub ws_messages_received_total: CounterVec,
+    /// Outbound WS messages by fixed message type label
+    pub ws_messages_sent_total: CounterVec,
+    /// Disconnects by reason: client | server | backpressure | error
+    pub ws_disconnects_total: CounterVec,
 
     /// Database query duration in seconds
     pub db_query_duration: Histogram,
@@ -54,6 +66,42 @@ impl Metrics {
             "Current number of active WebSocket connections",
         )
         .expect("Failed to create ws_connections gauge");
+
+        let ws_connections_by_role = GaugeVec::new(
+            Opts::new(
+                "xlmate_ws_connections_by_role",
+                "Open WebSocket connections labelled by role (player|spectator)",
+            ),
+            &["role"],
+        )
+        .expect("Failed to create ws_connections_by_role gauge");
+
+        let ws_messages_received_total = CounterVec::new(
+            Opts::new(
+                "xlmate_ws_messages_received_total",
+                "WebSocket messages received by message type",
+            ),
+            &["message_type"],
+        )
+        .expect("Failed to create ws_messages_received_total");
+
+        let ws_messages_sent_total = CounterVec::new(
+            Opts::new(
+                "xlmate_ws_messages_sent_total",
+                "WebSocket messages sent by message type",
+            ),
+            &["message_type"],
+        )
+        .expect("Failed to create ws_messages_sent_total");
+
+        let ws_disconnects_total = CounterVec::new(
+            Opts::new(
+                "xlmate_ws_disconnects_total",
+                "WebSocket disconnects by reason",
+            ),
+            &["reason"],
+        )
+        .expect("Failed to create ws_disconnects_total");
 
         let db_query_duration = Histogram::with_opts(
             HistogramOpts::new(
@@ -93,6 +141,14 @@ impl Metrics {
         )
         .expect("Failed to create game_events_total counter");
 
+        let spectator_queue_depth = GaugeVec::new(
+            Opts::new(
+                "xlmate_spectator_queue_depth",
+                "Buffered outbound frames per spectator game room",
+            ),
+            &["game_id"],
+        )
+        .expect("Failed to create spectator_queue_depth gauge");
 
         let spectator_frames_dropped_total = CounterVec::new(
             Opts::new(
@@ -120,6 +176,18 @@ impl Metrics {
             REGISTRY
                 .register(Box::new(ws_connections.clone()))
                 .expect("Failed to register ws_connections");
+            REGISTRY
+                .register(Box::new(ws_connections_by_role.clone()))
+                .expect("Failed to register ws_connections_by_role");
+            REGISTRY
+                .register(Box::new(ws_messages_received_total.clone()))
+                .expect("Failed to register ws_messages_received_total");
+            REGISTRY
+                .register(Box::new(ws_messages_sent_total.clone()))
+                .expect("Failed to register ws_messages_sent_total");
+            REGISTRY
+                .register(Box::new(ws_disconnects_total.clone()))
+                .expect("Failed to register ws_disconnects_total");
             REGISTRY
                 .register(Box::new(db_query_duration.clone()))
                 .expect("Failed to register db_query_duration");
@@ -150,6 +218,10 @@ impl Metrics {
         Metrics {
             active_games,
             ws_connections,
+            ws_connections_by_role,
+            ws_messages_received_total,
+            ws_messages_sent_total,
+            ws_disconnects_total,
             db_query_duration,
             matchmaking_queue_size,
             ai_requests_total,
@@ -317,5 +389,52 @@ pub async fn metrics_handler() -> HttpResponse {
         Err(e) => {
             HttpResponse::InternalServerError().body(format!("Failed to encode metrics: {}", e))
         }
+    }
+}
+
+pub fn increment_ws_connection_role(role: &str) {
+    if let Some(metrics) = get_global_metrics() {
+        metrics.ws_connections.inc();
+        metrics
+            .ws_connections_by_role
+            .with_label_values(&[role])
+            .inc();
+    }
+}
+
+pub fn decrement_ws_connection_role(role: &str) {
+    if let Some(metrics) = get_global_metrics() {
+        metrics.ws_connections.dec();
+        metrics
+            .ws_connections_by_role
+            .with_label_values(&[role])
+            .dec();
+    }
+}
+
+pub fn inc_ws_message_received(message_type: &str) {
+    if let Some(metrics) = get_global_metrics() {
+        metrics
+            .ws_messages_received_total
+            .with_label_values(&[message_type])
+            .inc();
+    }
+}
+
+pub fn inc_ws_message_sent(message_type: &str) {
+    if let Some(metrics) = get_global_metrics() {
+        metrics
+            .ws_messages_sent_total
+            .with_label_values(&[message_type])
+            .inc();
+    }
+}
+
+pub fn inc_ws_disconnect(reason: &str) {
+    if let Some(metrics) = get_global_metrics() {
+        metrics
+            .ws_disconnects_total
+            .with_label_values(&[reason])
+            .inc();
     }
 }

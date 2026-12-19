@@ -19,3 +19,15 @@ fn test() {
         ]
     );
 }
+
+
+#[test]
+fn test_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, PausableContract);
+    let client = PausableContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+    assert_eq!(client.version(), String::from_str(&env, env!("CARGO_PKG_VERSION")));
+}

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -99,6 +99,28 @@ class Settings(BaseSettings):
         ge=1,
         description="Maximum concurrent analyses per worker",
     )
+    environment: Literal["production", "development"] = Field(
+        default="production",
+        alias="ENVIRONMENT",
+        description=(
+            "Deployment mode (production or development); production requires "
+            "AGENT_ENGINE_TOKEN"
+        ),
+    )
+    agent_engine_token: SecretStr = Field(
+        default=SecretStr(""),
+        alias="AGENT_ENGINE_TOKEN",
+        description=(
+            "Shared secret clients send as 'Authorization: Bearer <token>' on the "
+            "WebSocket handshake (at least 16 characters)"
+        ),
+    )
+    agent_ws_max_concurrent_requests: int = Field(
+        default=4,
+        alias="AGENT_WS_MAX_CONCURRENT_REQUESTS",
+        ge=1,
+        description="Maximum analysis/NL requests processed at once per connection",
+    )
     redis_url: str = Field(
         default="redis://localhost:6379/0",
         alias="REDIS_URL",
@@ -143,6 +165,28 @@ def load_settings() -> Settings:
         ) from exc
 
 
+MIN_AGENT_ENGINE_TOKEN_LENGTH = 16
+
+
+def validate_auth_settings(settings: Settings) -> None:
+    """Fail fast when production would start without a usable credential.
+
+    Authentication is mandatory in production. In development it is enforced
+    whenever a token is configured and disabled only when none is set.
+    """
+
+    token = settings.agent_engine_token.get_secret_value()
+    if settings.environment == "production" and not token:
+        raise SettingsError(
+            "AGENT_ENGINE_TOKEN must be set when ENVIRONMENT=production. "
+            "Set ENVIRONMENT=development to run without authentication locally."
+        )
+    if token and len(token) < MIN_AGENT_ENGINE_TOKEN_LENGTH:
+        raise SettingsError(
+            f"AGENT_ENGINE_TOKEN must be at least {MIN_AGENT_ENGINE_TOKEN_LENGTH} characters."
+        )
+
+
 def env_example() -> str:
     """Render an ``.env.example`` directly from the settings model."""
 
@@ -154,6 +198,8 @@ def env_example() -> str:
             rendered = ""
         elif isinstance(default, bool):
             rendered = str(default).lower()
+        elif isinstance(default, SecretStr):
+            rendered = default.get_secret_value()
         else:
             rendered = str(default)
         description = field.description or name
@@ -161,4 +207,11 @@ def env_example() -> str:
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["Settings", "SettingsError", "env_example", "load_settings"]
+__all__ = [
+    "MIN_AGENT_ENGINE_TOKEN_LENGTH",
+    "Settings",
+    "SettingsError",
+    "env_example",
+    "load_settings",
+    "validate_auth_settings",
+]

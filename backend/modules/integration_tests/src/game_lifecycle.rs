@@ -88,6 +88,8 @@ macro_rules! game_app {
         test::init_service(
             App::new()
                 .app_data(web::Data::new($pool.clone()))
+                // BE-216: complete_game invalidates the leaderboard cache.
+                .app_data(redis_pool())
                 .wrap(JwtAuthMiddleware::new(TEST_JWT_SECRET.to_string(), TOKEN_TTL))
                 .service(
                     web::scope("/v1/games")

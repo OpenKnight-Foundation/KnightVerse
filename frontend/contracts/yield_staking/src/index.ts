@@ -163,6 +163,12 @@ export interface Client {
   unstake: ({caller, pool_id, amount}: {caller: string, pool_id: u64, amount: i128}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
+   * Construct and simulate a version transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Contract crate version, sourced from the compiled WASM.
+   */
+  version: (options?: MethodOptions) => Promise<AssembledTransaction<string>>
+
+  /**
    * Construct and simulate a position transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Position state for (organizer, pool_id), if it exists.
    */
@@ -323,6 +329,7 @@ export class Client extends ContractClient {
         "AAAAAAAAADlUaGUgdW5kZXJseWluZyB0b2tlbiBmaXhlZCBieSB0aGUgZmlyc3QgZGVwb3NpdCAoaWYgYW55KS4AAAAAAAAFdG9rZW4AAAAAAAAAAAAAAQAAA+gAAAAT",
         "AAAAAAAAAAAAAAAHdW5wYXVzZQAAAAABAAAAAAAAAAZjYWxsZXIAAAAAABMAAAABAAAD6QAAA+0AAAAAAAAH0AAAAA1Db250cmFjdEVycm9yAAAA",
         "AAAAAAAAAIVVbnN0YWtlIGBhbW91bnRgIG9mIHByaW5jaXBhbCBmcm9tIHRoZSBjYWxsZXIncyBvd24gcG9zaXRpb24gYmFjayB0bwp0aGUgY2FsbGVyIChlLmcuIHRoZSB0b3VybmFtZW50IHdhcyBjYW5jZWxsZWQpIHdpdGhvdXQgc2V0dGxpbmcuAAAAAAAAB3Vuc3Rha2UAAAAAAwAAAAAAAAAGY2FsbGVyAAAAAAATAAAAAAAAAAdwb29sX2lkAAAAAAYAAAAAAAAABmFtb3VudAAAAAAACwAAAAEAAAPpAAAD7QAAAAAAAAfQAAAADUNvbnRyYWN0RXJyb3IAAAA=",
+        "AAAAAAAAADdDb250cmFjdCBjcmF0ZSB2ZXJzaW9uLCBzb3VyY2VkIGZyb20gdGhlIGNvbXBpbGVkIFdBU00uAAAAAAd2ZXJzaW9uAAAAAAAAAAABAAAAEA==",
         "AAAAAAAAADZQb3NpdGlvbiBzdGF0ZSBmb3IgKG9yZ2FuaXplciwgcG9vbF9pZCksIGlmIGl0IGV4aXN0cy4AAAAAAAhwb3NpdGlvbgAAAAIAAAAAAAAACW9yZ2FuaXplcgAAAAAAABMAAAAAAAAAB3Bvb2xfaWQAAAAABgAAAAEAAAPoAAAH0AAAAAlQb29sU3RhdGUAAAA=",
         "AAAAAAAAAAAAAAAIdHJlYXN1cnkAAAAAAAAAAQAAA+kAAAATAAAH0AAAAA1Db250cmFjdEVycm9yAAAA",
         "AAAAAAAAAAAAAAAJaXNfcGF1c2VkAAAAAAAAAAAAAAEAAAAB",
@@ -357,6 +364,7 @@ export class Client extends ContractClient {
         token: this.txFromJSON<Option<string>>,
         unpause: this.txFromJSON<Result<void>>,
         unstake: this.txFromJSON<Result<void>>,
+        version: this.txFromJSON<string>,
         position: this.txFromJSON<Option<PoolState>>,
         treasury: this.txFromJSON<Result<string>>,
         is_paused: this.txFromJSON<boolean>,

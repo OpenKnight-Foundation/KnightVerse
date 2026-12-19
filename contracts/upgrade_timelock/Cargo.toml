@@ -2,6 +2,7 @@
 name = "upgrade_timelock"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Shared timelocked upgrade path (propose -> wait -> apply) for KnightVerse contracts (SC-105)"
 
 [features]

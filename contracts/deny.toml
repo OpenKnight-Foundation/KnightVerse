@@ -32,6 +32,11 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# Workspace contract crates are not published to crates.io (publish = false),
+# so they don't need a license expression.
+[licenses.private]
+ignore = true
+
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"

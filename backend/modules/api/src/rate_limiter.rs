@@ -269,7 +269,7 @@ where
             // INCR the key — if it returns 1 (key was just created), set EXPIRE.
             let incr_result = tokio::time::timeout(
                 redis_timeout,
-                redis::cmd("INCR").arg(&redis_key).query_async::<_, u64>(&mut conn),
+                redis::cmd("INCR").arg(&redis_key).query_async::<u64>(&mut conn),
             )
             .await;
             let count: u64 = match incr_result {
@@ -305,7 +305,7 @@ where
                     redis::cmd("EXPIRE")
                         .arg(&redis_key)
                         .arg(window_seconds)
-                        .query_async::<_, ()>(&mut conn),
+                        .query_async::<()>(&mut conn),
                 )
                 .await;
                 match expire_result {
@@ -330,7 +330,7 @@ where
             // Get TTL for the reset header (best-effort; do not block outage decision).
             let ttl: i64 = match tokio::time::timeout(
                 redis_timeout,
-                redis::cmd("TTL").arg(&redis_key).query_async::<_, i64>(&mut conn),
+                redis::cmd("TTL").arg(&redis_key).query_async::<i64>(&mut conn),
             )
             .await
             {
@@ -1098,7 +1098,7 @@ mod tests {
         assert_eq!(json["code"], "RATE_LIMITER_UNAVAILABLE");
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn test_outage_policy_defaults() {
         let cfg = deadpool_redis::Config::from_url("redis://127.0.0.1:1");
         let pool = cfg

@@ -134,8 +134,8 @@ pub struct YieldStakingContract;
 #[contractimpl]
 impl YieldStakingContract {
     /// Contract crate version, sourced from the compiled WASM.
-    pub fn version(env: Env) -> String {
-        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
     }
 
     /// Initialize the contract with an admin (whitelists, staking, settling)

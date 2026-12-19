@@ -44,7 +44,73 @@ pub enum GameResult {
     InProgress,
 }
 
+// BE-215: per-category time-control bounds, categorized by base time the
+// way lichess/chess.com do (bullet/blitz/rapid/classical). Each category also
+// bounds how large an increment makes sense for it — a 30s increment on a
+// 1-minute bullet game is really a different (and unhandled) time control
+// wearing a bullet base time, not a fast game. `time_control`'s own 60-7200s
+// range is enforced separately by the `#[validate(range(...))]` attribute on
+// the field, so these bands only need to cover that range.
+struct TimeControlCategory {
+    name: &'static str,
+    /// Inclusive base-time bounds (seconds) that place a game in this category.
+    base_seconds: (i32, i32),
+    /// Inclusive bounds on `increment` (seconds) sensible for this category.
+    increment_range: (i32, i32),
+}
+
+const TIME_CONTROL_CATEGORIES: &[TimeControlCategory] = &[
+    TimeControlCategory {
+        name: "bullet",
+        base_seconds: (60, 179),
+        increment_range: (0, 1),
+    },
+    TimeControlCategory {
+        name: "blitz",
+        base_seconds: (180, 479),
+        increment_range: (0, 5),
+    },
+    TimeControlCategory {
+        name: "rapid",
+        base_seconds: (480, 1499),
+        increment_range: (0, 30),
+    },
+    TimeControlCategory {
+        name: "classical",
+        base_seconds: (1500, 7200),
+        increment_range: (0, 60),
+    },
+];
+
+/// Rejects an `increment` that doesn't make sense for the category its base
+/// `time_control` falls into (BE-215). `time_control`/`increment`'s own
+/// absolute ranges are still enforced by the `#[validate(range(...))]`
+/// attributes on the fields themselves; this only narrows `increment`
+/// further within whichever category the base time lands in.
+fn validate_time_control_category(req: &CreateGameRequest) -> Result<(), ValidationError> {
+    let category = TIME_CONTROL_CATEGORIES
+        .iter()
+        .find(|c| req.time_control >= c.base_seconds.0 && req.time_control <= c.base_seconds.1)
+        .unwrap_or_else(|| TIME_CONTROL_CATEGORIES.last().unwrap());
+
+    let (min_increment, max_increment) = category.increment_range;
+    if req.increment < min_increment || req.increment > max_increment {
+        let mut error = ValidationError::new("time_control_category");
+        error.message = Some(
+            format!(
+                "A {} time control ({}s base) allows an increment between {} and {} seconds; got {}",
+                category.name, req.time_control, min_increment, max_increment, req.increment
+            )
+            .into(),
+        );
+        return Err(error);
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema, Validate)]
+#[validate(schema(function = "validate_time_control_category", skip_on_field_errors = true))]
 pub struct CreateGameRequest {
     #[validate(range(
         min = 60,
@@ -224,4 +290,64 @@ pub struct CompleteGameResponse {
     pub rating_change_black: i32,
 
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod time_control_validation_tests {
+    use super::*;
+
+    fn req(time_control: i32, increment: i32) -> CreateGameRequest {
+        CreateGameRequest {
+            time_control,
+            increment,
+            player_color: None,
+            opponent_id: None,
+        }
+    }
+
+    #[test]
+    fn bullet_boundaries() {
+        assert!(req(60, 0).validate().is_ok(), "bullet floor, no increment");
+        assert!(req(179, 1).validate().is_ok(), "bullet ceiling, increment at cap");
+        assert!(
+            req(100, 2).validate().is_err(),
+            "increment above the bullet cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn blitz_boundaries() {
+        assert!(req(180, 5).validate().is_ok(), "blitz floor, increment at cap");
+        assert!(req(479, 0).validate().is_ok(), "blitz ceiling, no increment");
+        assert!(
+            req(300, 6).validate().is_err(),
+            "increment above the blitz cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn rapid_boundaries() {
+        assert!(req(480, 30).validate().is_ok(), "rapid floor, increment at cap");
+        assert!(req(1499, 0).validate().is_ok(), "rapid ceiling, no increment");
+        assert!(
+            req(600, 31).validate().is_err(),
+            "increment above the rapid cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn classical_boundaries() {
+        assert!(req(1500, 0).validate().is_ok(), "classical floor");
+        assert!(req(7200, 60).validate().is_ok(), "classical ceiling, max global increment");
+    }
+
+    #[test]
+    fn absolute_range_violations_are_still_rejected() {
+        // Below the global floor / above the global ceiling / negative
+        // increment — the pre-existing field-level ranges this ticket must
+        // not weaken.
+        assert!(req(59, 0).validate().is_err(), "zero/near-zero base time");
+        assert!(req(7201, 0).validate().is_err(), "multi-day-scale base time");
+        assert!(req(600, -1).validate().is_err(), "negative increment");
+    }
 }

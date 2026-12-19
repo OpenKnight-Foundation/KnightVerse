@@ -2,7 +2,7 @@ use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, BytesN, Env, String,
+    Address, BytesN, Env,
 };
 
 const STAKE: i128 = 1_000;
@@ -903,7 +903,7 @@ fn property_invariants_hold_under_random_sequences() {
             // sequence is limited by its own logic, not the default per-test budget.
 
             ctx.env.budget().reset_unlimited();
-            let m = ((lcg(&mut state) % max_match) + 1) as u64;
+            let m = (lcg(&mut state) % max_match) + 1;
             let mi = m as usize;
             let escrow = client(&ctx).get_escrow(&m).unwrap();
             let action = lcg(&mut state) % 7;

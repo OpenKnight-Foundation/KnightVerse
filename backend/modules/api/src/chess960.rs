@@ -63,28 +63,6 @@ pub struct StatsResponse {
     pub version: String,
 }
 
-#[utoipa::path(
-    get,
-    path = "/v1/chess960/position",
-    params(
-        ("number" = Option<u16>, Query, description = "Position number, 1-960"),
-        ("random" = Option<bool>, Query, description = "Return a random position instead")
-    ),
-    responses(
-        (status = 200, description = "Chess960 starting position"),
-        (status = 400, description = "Neither `number` nor `random=true` supplied"),
-        (status = 404, description = "Position number out of range")
-    ),
-    tag = "Chess960"
-)]
-fn etag_for_json<T: Serialize>(value: &T) -> Option<String> {
-    let body = serde_json::to_vec(value).ok()?;
-    let mut hasher = Sha256::new();
-    hasher.update(&body);
-    let digest = hex::encode(hasher.finalize());
-    Some(format!("W/\"{}\"", &digest[..16]))
-}
-
 fn cached_json<T: Serialize>(req: &HttpRequest, value: &T, max_age: u32) -> HttpResponse {
     let body = match serde_json::to_vec(value) {
         Ok(b) => b,
@@ -112,6 +90,20 @@ fn cached_json<T: Serialize>(req: &HttpRequest, value: &T, max_age: u32) -> Http
         .body(body)
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/chess960/position",
+    params(
+        ("number" = Option<u16>, Query, description = "Position number, 1-960"),
+        ("random" = Option<bool>, Query, description = "Return a random position instead")
+    ),
+    responses(
+        (status = 200, description = "Chess960 starting position"),
+        (status = 400, description = "Neither `number` nor `random=true` supplied"),
+        (status = 404, description = "Position number out of range")
+    ),
+    tag = "Chess960"
+)]
 pub async fn get_position(req: HttpRequest, query: web::Query<PositionQuery>) -> Result<HttpResponse> {
     let position = if query.random.unwrap_or(false) {
         let random_id = rand::thread_rng().gen_range(1..=960);

@@ -35,6 +35,13 @@ fn cache_key(category: &str, limit: u64, cursor: Option<&str>) -> String {
     )
 }
 
+fn etag_for(body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("W/\"{}\"", &digest[..16])
+}
+
 #[utoipa::path(
     get,
     path = "/v1/leaderboard",
@@ -49,13 +56,6 @@ fn cache_key(category: &str, limit: u64, cursor: Option<&str>) -> String {
     ),
     tag = "Leaderboard"
 )]
-fn etag_for(body: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(body.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    format!("W/\"{}\"", &digest[..16])
-}
-
 #[get("")]
 pub async fn get_leaderboard(
     req: HttpRequest,

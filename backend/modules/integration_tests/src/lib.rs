@@ -13,6 +13,12 @@
 //!
 //! - [`support`] — fixtures: database, migrations, players, tokens.
 //! - [`game_lifecycle`] — register → login → create → join → move → complete.
+//! - [`password_reset`] — request reset → reset → old creds/token/sessions
+//!   invalidated (BE-218).
+//! - [`leaderboard`] — repeated requests hit the Redis cache, and an
+//!   unreachable Redis falls back to the database (BE-216).
 
 pub mod game_lifecycle;
+pub mod leaderboard;
+pub mod password_reset;
 pub mod support;

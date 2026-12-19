@@ -116,6 +116,10 @@ export interface PendingUpgrade {
  * Ledger timestamp from which `apply_upgrade` is allowed.
  */
 eta: u64;
+  /**
+ * Ledger timestamp after which `apply_upgrade` is no longer allowed.
+ */
+expires_at: u64;
   wasm_hash: Buffer;
 }
 
@@ -258,7 +262,7 @@ export interface Client {
    * Construct and simulate a propose_upgrade transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Admin only. Records `wasm_hash` as the pending upgrade (restarting the
    * timelock if one was already pending) and returns the timestamp from
-   * which it can be applied. Emits `("upg_prop", wasm_hash) -> eta`.
+   * which it can be applied. Emits `("upg_prop", wasm_hash) -> (eta, expires_at)`.
    */
   propose_upgrade: ({wasm_hash}: {wasm_hash: Buffer}, options?: MethodOptions) => Promise<AssembledTransaction<u64>>
 
@@ -291,6 +295,11 @@ export interface Client {
    * Construct and simulate a is_pool_whitelisted transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
   is_pool_whitelisted: ({pool}: {pool: string}, options?: MethodOptions) => Promise<AssembledTransaction<boolean>>
+
+  /**
+   * Construct and simulate a clear_expired_upgrade transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   */
+  clear_expired_upgrade: (options?: MethodOptions) => Promise<AssembledTransaction<null>>
 
   /**
    * Construct and simulate a organizer_position_count transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
@@ -345,15 +354,16 @@ export class Client extends ContractClient {
         "AAAAAAAAAENFc2Nyb3dlZCBwYXlvdXQgYmFsYW5jZSBjcmVkaXRlZCB0byBgd2hvYCBieSBzZXR0bGVtZW50L2hhcnZlc3RpbmcuAAAAAA5lc2Nyb3dfYmFsYW5jZQAAAAAAAQAAAAAAAAADd2hvAAAAABMAAAABAAAACw==",
         "AAAAAAAAAMxXaGl0ZWxpc3QgYSBsaXF1aWRpdHkgcG9vbCBjb250cmFjdC4gT25seSB3aGl0ZWxpc3RlZCBhZGRyZXNzZXMgY2FuCnJlY2VpdmUgcHJpbmNpcGFsIGZyb20gYHN0YWtlYCDigJQgYSBjb21wcm9taXNlZCBhZG1pbiBjYW5ub3Qgc2lsZW50bHkKcG9pbnQgcHJpemUgZnVuZHMgYXQgYW4gYXJiaXRyYXJ5ICJwb29sIiB0aGF0IHdhcyBuZXZlciByZXZpZXdlZC4AAAAOd2hpdGVsaXN0X3Bvb2wAAAAAAAIAAAAAAAAABmNhbGxlcgAAAAAAEwAAAAAAAAAEcG9vbAAAABMAAAABAAAD6QAAA+0AAAAAAAAH0AAAAA1Db250cmFjdEVycm9yAAAA",
         "AAAAAAAAAD9UaGUgcGVuZGluZyB1cGdyYWRlIGFuZCB0aGUgdGltZSBpdCBiZWNvbWVzIGFwcGxpY2FibGUsIGlmIGFueS4AAAAAD3BlbmRpbmdfdXBncmFkZQAAAAAAAAAAAQAAA+gAAAfQAAAADlBlbmRpbmdVcGdyYWRlAAA=",
-        "AAAAAAAAAMtBZG1pbiBvbmx5LiBSZWNvcmRzIGB3YXNtX2hhc2hgIGFzIHRoZSBwZW5kaW5nIHVwZ3JhZGUgKHJlc3RhcnRpbmcgdGhlCnRpbWVsb2NrIGlmIG9uZSB3YXMgYWxyZWFkeSBwZW5kaW5nKSBhbmQgcmV0dXJucyB0aGUgdGltZXN0YW1wIGZyb20Kd2hpY2ggaXQgY2FuIGJlIGFwcGxpZWQuIEVtaXRzIGAoInVwZ19wcm9wIiwgd2FzbV9oYXNoKSAtPiBldGFgLgAAAAAPcHJvcG9zZV91cGdyYWRlAAAAAAEAAAAAAAAACXdhc21faGFzaAAAAAAAA+4AAAAgAAAAAQAAAAY=",
+        "AAAAAAAAANlBZG1pbiBvbmx5LiBSZWNvcmRzIGB3YXNtX2hhc2hgIGFzIHRoZSBwZW5kaW5nIHVwZ3JhZGUgKHJlc3RhcnRpbmcgdGhlCnRpbWVsb2NrIGlmIG9uZSB3YXMgYWxyZWFkeSBwZW5kaW5nKSBhbmQgcmV0dXJucyB0aGUgdGltZXN0YW1wIGZyb20Kd2hpY2ggaXQgY2FuIGJlIGFwcGxpZWQuIEVtaXRzIGAoInVwZ19wcm9wIiwgd2FzbV9oYXNoKSAtPiAoZXRhLCBleHBpcmVzX2F0KWAuAAAAAAAAD3Byb3Bvc2VfdXBncmFkZQAAAAABAAAAAAAAAAl3YXNtX2hhc2gAAAAAAAPuAAAAIAAAAAEAAAAG",
         "AAAABAAAAD1FcnJvcnMgc3VyZmFjZWQgdGhyb3VnaCB0aGUgZ2VuZXJhdGVkIGB0cnlfKmAgY2xpZW50IG1ldGhvZHMuAAAAAAAAAAAAAA1Db250cmFjdEVycm9yAAAAAAAAEAAAAAAAAAASQWxyZWFkeUluaXRpYWxpemVkAAAAAAABAAAAAAAAAA5Ob3RJbml0aWFsaXplZAAAAAAAAgAAAAAAAAAMVW5hdXRob3JpemVkAAAAAwAAAAAAAAANSW52YWxpZEFtb3VudAAAAAAAAAQAAAAAAAAAElBvb2xOb3RXaGl0ZWxpc3RlZAAAAAAABQAAAAAAAAAWUG9vbEFscmVhZHlXaGl0ZWxpc3RlZAAAAAAABgAAAAAAAAAYVG91cm5hbWVudEFscmVhZHlTZXR0bGVkAAAABwAAAAAAAAANUmVlbnRyYW50Q2FsbAAAAAAAAAgAAAB7U2V0dGxlbWVudCB3b3VsZCByZXR1cm4gbGVzcyB0aGFuIHRoZSBkZXBvc2l0ZWQgcHJpbmNpcGFsIGFuZCB0aGUKb3JnYW5pemVyIGRpZCBub3QgYWNjZXB0IHByaW5jaXBhbCByaXNrICh6ZXJvLWxvc3MgbW9kZSkuAAAAAA1QcmluY2lwYWxMb3NzAAAAAAAACQAAACNQZXJjZW50YWdlcyBtdXN0IGJlIHdpdGhpbiAxLi49MTAwLgAAAAARSW52YWxpZFBlcmNlbnRhZ2UAAAAAAAAKAAAAJFBlcmNlbnRhZ2VzIG11c3Qgc3VtIHRvIGV4YWN0bHkgMTAwLgAAABVQZXJjZW50YWdlU3VtTWlzbWF0Y2gAAAAAAAALAAAAL0F0IGxlYXN0IG9uZSB3aW5uZXIgaXMgcmVxdWlyZWQgZm9yIHNldHRsZW1lbnQuAAAAAAxFbXB0eVdpbm5lcnMAAAAMAAAAJlRoZSByZXF1ZXN0ZWQgcG9zaXRpb24gZG9lcyBub3QgZXhpc3QuAAAAAAAMUG9vbE5vdEZvdW5kAAAADQAAAB5DaGVja2VkIGFyaXRobWV0aWMgb3ZlcmZsb3dlZC4AAAAAABJBcml0aG1ldGljT3ZlcmZsb3cAAAAAAA4AAABGVGhlIHBvb2wncyB1bmRlcmx5aW5nIHRva2VuIGRvZXMgbm90IG1hdGNoIHRoZSBjb250cmFjdCdzIGZpeGVkIHRva2VuLgAAAAAADVRva2VuTWlzbWF0Y2gAAAAAAAAPAAAAPlN0YXRlLWNoYW5naW5nIGNhbGxzIGFyZSBibG9ja2VkIHdoaWxlIHRoZSBjb250cmFjdCBpcyBwYXVzZWQuAAAAAAAOQ29udHJhY3RQYXVzZWQAAAAAABA=",
         "AAAAAAAAAH9SZW1vdmUgYSBsaXF1aWRpdHkgcG9vbCBmcm9tIHRoZSB3aGl0ZWxpc3QuIEV4aXN0aW5nIHBvc2l0aW9ucyBhcmUKdW5hZmZlY3RlZCDigJQgdGhleSBjb250aW51ZSB0byBoYXJ2ZXN0IGFuZCBzZXR0bGUgbm9ybWFsbHkuAAAAABB1bndoaXRlbGlzdF9wb29sAAAAAgAAAAAAAAAGY2FsbGVyAAAAAAATAAAAAAAAAARwb29sAAAAEwAAAAEAAAPpAAAD7QAAAAAAAAfQAAAADUNvbnRyYWN0RXJyb3IAAAA=",
         "AAAAAAAAAdVTZXR0bGUgYSBjb25jbHVkZWQgdG91cm5hbWVudDogdmVyaWZ5IHByaW5jaXBhbCBzYWZldHksIHdpdGhkcmF3IHRoZQpmdWxsIHBvc2l0aW9uIChwcmluY2lwYWwgKyBhY2NydWVkIHlpZWxkKSBmcm9tIHRoZSBwb29sLCBhbmQgY3JlZGl0CnRoZSB3aG9sZSBiYWxhbmNlIHRvIGB3aW5uZXJzYCBieSBgcGVyY2VudGFnZXNgIGluIHRoZSBlc2Nyb3cgbGVkZ2VyIOKAlAptaXJyb3JpbmcgdGhlIGBwYXlvdXRfdG91cm5hbWVudGAgY29udmVudGlvbiBvZiBgZ2FtZV9jb250cmFjdGAKKHBlcmNlbnRhZ2VzIDEuLj0xMDAgc3VtbWluZyB0byBleGFjdGx5IDEwMDsgZGl2aXNpb24gZHVzdCBnb2VzIHRvIHRoZQpmaXJzdCB3aW5uZXIgc28gdGhlIGRpc3RyaWJ1dGlvbiBpcyBhbHdheXMgZXhhY3QpLiBQcmV2aW91c2x5CmhhcnZlc3RlZC1idXQtdW5jbGFpbWVkIHlpZWxkIGlzIGluY2x1ZGVkIGluIHRoZSBkaXN0cmlidXRpb24uAAAAAAAAEXNldHRsZV90b3VybmFtZW50AAAAAAAABAAAAAAAAAAGY2FsbGVyAAAAAAATAAAAAAAAAAdwb29sX2lkAAAAAAYAAAAAAAAAB3dpbm5lcnMAAAAD6gAAABMAAAAAAAAAC3BlcmNlbnRhZ2VzAAAAA+oAAAALAAAAAQAAA+kAAAPtAAAAAAAAB9AAAAANQ29udHJhY3RFcnJvcgAAAA==",
         "AAAAAAAAAEQjMTU2MjogcGFnZWQgdmlldyBpbnN0ZWFkIG9mIHJldHVybmluZyBhbiB1bmJvdW5kZWQgbWFwIGluIG9uZSByZWFkLgAAABJnZXRfcG9zaXRpb25zX3BhZ2UAAAAAAAMAAAAAAAAACW9yZ2FuaXplcgAAAAAAABMAAAAAAAAABXN0YXJ0AAAAAAAABgAAAAAAAAAFbGltaXQAAAAAAAAEAAAAAQAAA+oAAAPtAAAAAgAAAAYAAAfQAAAACVBvb2xTdGF0ZQAAAA==",
         "AAAAAAAAAAAAAAATaXNfcG9vbF93aGl0ZWxpc3RlZAAAAAABAAAAAAAAAARwb29sAAAAEwAAAAEAAAAB",
+        "AAAAAAAAAAAAAAAVY2xlYXJfZXhwaXJlZF91cGdyYWRlAAAAAAAAAAAAAAA=",
         "AAAAAAAAAAAAAAAYb3JnYW5pemVyX3Bvc2l0aW9uX2NvdW50AAAAAQAAAAAAAAAJb3JnYW5pemVyAAAAAAAAEwAAAAEAAAAE",
         "AAAAAAAAALBFeHBsaWNpdGx5IGFjY2VwdCAob3IgcmV2b2tlKSBwcmluY2lwYWwgcmlzayBmb3IgYSBwb3NpdGlvbi4gT25seSB0aGUKYWRtaW4gbWF5IGRvIHRoaXM7IGl0IGlzIHJlcXVpcmVkIGJlZm9yZSBhIHNldHRsZW1lbnQgdGhhdCB3b3VsZApyZXR1cm4gbGVzcyB0aGFuIHRoZSBkZXBvc2l0ZWQgcHJpbmNpcGFsLgAAABhzZXRfYWxsb3dfcHJpbmNpcGFsX2xvc3MAAAADAAAAAAAAAAZjYWxsZXIAAAAAABMAAAAAAAAAB3Bvb2xfaWQAAAAABgAAAAAAAAAFYWxsb3cAAAAAAAABAAAAAQAAA+kAAAPtAAAAAAAAB9AAAAANQ29udHJhY3RFcnJvcgAAAA==",
-        "AAAAAQAAAAAAAAAAAAAADlBlbmRpbmdVcGdyYWRlAAAAAAACAAAAN0xlZGdlciB0aW1lc3RhbXAgZnJvbSB3aGljaCBgYXBwbHlfdXBncmFkZWAgaXMgYWxsb3dlZC4AAAAAA2V0YQAAAAAGAAAAAAAAAAl3YXNtX2hhc2gAAAAAAAPuAAAAIA==" ]),
+        "AAAAAQAAAAAAAAAAAAAADlBlbmRpbmdVcGdyYWRlAAAAAAADAAAAN0xlZGdlciB0aW1lc3RhbXAgZnJvbSB3aGljaCBgYXBwbHlfdXBncmFkZWAgaXMgYWxsb3dlZC4AAAAAA2V0YQAAAAAGAAAAQkxlZGdlciB0aW1lc3RhbXAgYWZ0ZXIgd2hpY2ggYGFwcGx5X3VwZ3JhZGVgIGlzIG5vIGxvbmdlciBhbGxvd2VkLgAAAAAACmV4cGlyZXNfYXQAAAAAAAYAAAAAAAAACXdhc21faGFzaAAAAAAAA+4AAAAg" ]),
       options
     )
   }
@@ -383,6 +393,7 @@ export class Client extends ContractClient {
         settle_tournament: this.txFromJSON<Result<void>>,
         get_positions_page: this.txFromJSON<Array<readonly [u64, PoolState]>>,
         is_pool_whitelisted: this.txFromJSON<boolean>,
+        clear_expired_upgrade: this.txFromJSON<null>,
         organizer_position_count: this.txFromJSON<u32>,
         set_allow_principal_loss: this.txFromJSON<Result<void>>
   }

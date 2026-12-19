@@ -5,9 +5,9 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger},
-    Address, BytesN, Env, IntoVal, Symbol,
+    Address, BytesN, Env, IntoVal, Symbol, TryIntoVal,
 };
-use upgrade_timelock::{testutils::upload_target, UPGRADE_DELAY_SECS};
+use upgrade_timelock::{testutils::upload_target, UPGRADE_APPLY_WINDOW_SECS, UPGRADE_DELAY_SECS};
 
 const T0: u64 = 1_700_000_000;
 
@@ -27,7 +27,9 @@ fn upgrade_applies_only_after_48h_timelock() {
     let (env, client, admin) = setup();
     let hash = upload_target(&env);
 
-    assert_eq!(client.propose_upgrade(&hash), T0 + UPGRADE_DELAY_SECS);
+    let eta = client.propose_upgrade(&hash);
+    let expires_at = eta + UPGRADE_APPLY_WINDOW_SECS;
+    assert_eq!(eta, T0 + UPGRADE_DELAY_SECS);
     // the proposal was authorised by the stored admin
     assert_eq!(env.auths()[0].0, admin);
     let ev = env.events().all().last().unwrap();
@@ -35,11 +37,13 @@ fn upgrade_applies_only_after_48h_timelock() {
         ev.1,
         (Symbol::new(&env, "upg_prop"), hash.clone()).into_val(&env)
     );
+    let data: (u64, u64) = ev.2.try_into_val(&env).unwrap();
+    assert_eq!(data, (eta, expires_at));
 
     let p = client.pending_upgrade().unwrap();
     assert_eq!(
-        (p.wasm_hash, p.eta),
-        (hash.clone(), T0 + UPGRADE_DELAY_SECS)
+        (p.wasm_hash, p.eta, p.expires_at),
+        (hash.clone(), eta, expires_at)
     );
 
     // too early: immediately and one second before the timelock expires
@@ -87,6 +91,22 @@ fn cancelled_upgrade_cannot_be_applied() {
     env.ledger()
         .with_mut(|l| l.timestamp = T0 + UPGRADE_DELAY_SECS);
     assert!(client.try_apply_upgrade().is_err());
+}
+
+#[test]
+fn upgrade_cannot_be_applied_after_application_window() {
+    let (env, client, _admin) = setup();
+    let hash = upload_target(&env);
+    let eta = client.propose_upgrade(&hash);
+    let expires_at = eta + UPGRADE_APPLY_WINDOW_SECS;
+
+    env.ledger().with_mut(|l| l.timestamp = expires_at + 1);
+    assert!(client.try_apply_upgrade().is_err());
+    assert!(client.pending_upgrade().is_some());
+
+    env.set_auths(&[]);
+    client.clear_expired_upgrade();
+    assert!(client.pending_upgrade().is_none());
 }
 
 #[test]

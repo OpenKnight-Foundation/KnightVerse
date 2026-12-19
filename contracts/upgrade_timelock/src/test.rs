@@ -1,11 +1,11 @@
 #![cfg(test)]
 extern crate std;
 
-use crate::{testutils::upload_target, UPGRADE_DELAY_SECS};
+use crate::{testutils::upload_target, UPGRADE_APPLY_WINDOW_SECS, UPGRADE_DELAY_SECS};
 use soroban_sdk::{
     contract, contractimpl,
     testutils::{Events, Ledger},
-    BytesN, Env,
+    BytesN, Env, IntoVal, Symbol, TryIntoVal,
 };
 
 #[contract]
@@ -21,6 +21,9 @@ impl Host {
     }
     pub fn cancel(env: Env) {
         crate::cancel(&env)
+    }
+    pub fn clear_expired(env: Env) {
+        crate::clear_expired(&env)
     }
     pub fn pending(env: Env) -> Option<crate::PendingUpgrade> {
         crate::pending(&env)
@@ -40,9 +43,17 @@ fn propose_sets_eta_48h_ahead_and_emits_event() {
     let (env, c) = setup();
     let hash = upload_target(&env);
     let eta = c.propose(&hash);
+    let expires_at = eta + UPGRADE_APPLY_WINDOW_SECS;
     assert_eq!(eta, 1_000 + UPGRADE_DELAY_SECS);
-    assert_eq!(c.pending().unwrap().wasm_hash, hash);
+    let pending = c.pending().unwrap();
+    assert_eq!(pending.wasm_hash, hash);
+    assert_eq!(pending.eta, eta);
+    assert_eq!(pending.expires_at, expires_at);
     assert_eq!(env.events().all().len(), 1);
+    let ev = env.events().all().last().unwrap();
+    assert_eq!(ev.1, (Symbol::new(&env, "upg_prop"), hash).into_val(&env));
+    let data: (u64, u64) = ev.2.try_into_val(&env).unwrap();
+    assert_eq!(data, (eta, expires_at));
 }
 
 #[test]
@@ -100,4 +111,46 @@ fn cancel_removes_pending_upgrade() {
         .with_mut(|l| l.timestamp = 1_000 + UPGRADE_DELAY_SECS);
     assert!(c.try_apply().is_err());
     assert!(c.try_cancel().is_err());
+}
+
+#[test]
+fn apply_inside_window_works_at_last_valid_second() {
+    let (env, c) = setup();
+    let hash = upload_target(&env);
+    let eta = c.propose(&hash);
+    env.ledger()
+        .with_mut(|l| l.timestamp = eta + UPGRADE_APPLY_WINDOW_SECS);
+    assert_eq!(c.apply(), hash);
+    assert!(c.try_pending().is_err());
+}
+
+#[test]
+fn apply_after_window_fails_and_stale_upgrade_can_be_cleared() {
+    let (env, c) = setup();
+    let hash = upload_target(&env);
+    let eta = c.propose(&hash);
+    let expires_at = eta + UPGRADE_APPLY_WINDOW_SECS;
+
+    env.ledger().with_mut(|l| l.timestamp = expires_at + 1);
+    assert!(c.try_apply().is_err());
+    assert!(c.pending().is_some());
+
+    c.clear_expired();
+    assert!(c.pending().is_none());
+    let ev = env.events().all().last().unwrap();
+    assert_eq!(ev.1, (Symbol::new(&env, "upg_expr"), hash).into_val(&env));
+    let data: u64 = ev.2.try_into_val(&env).unwrap();
+    assert_eq!(data, expires_at);
+    assert!(c.try_apply().is_err());
+    assert!(c.try_clear_expired().is_err());
+}
+
+#[test]
+fn clear_expired_rejects_upgrade_inside_window() {
+    let (env, c) = setup();
+    let hash = upload_target(&env);
+    let eta = c.propose(&hash);
+    env.ledger().with_mut(|l| l.timestamp = eta);
+    assert!(c.try_clear_expired().is_err());
+    assert!(c.pending().is_some());
 }

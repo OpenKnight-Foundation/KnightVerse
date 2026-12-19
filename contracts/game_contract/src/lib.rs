@@ -156,6 +156,8 @@ const MULTISIG_SIGNERS: Symbol = symbol_short!("MS_SIGN"); // Vec<Address>
 const MULTISIG_THRESHOLD: Symbol = symbol_short!("MS_THRES"); // u32
 const PENDING_FEE_PROPOSAL: Symbol = symbol_short!("MS_PROP"); // Option<FeeProposal>
 const FEE_PROPOSAL_APPROVALS: Symbol = symbol_short!("MS_APPR"); // Map<Address, bool>
+/// How long a proposed fee change remains approval-eligible: 7 days.
+pub const FEE_PROPOSAL_LIFETIME_SECS: u64 = 7 * 24 * 60 * 60;
 
 // Persistent Player Profiles (#521) – PERSISTENT storage for long-term availability
 // This key stores all player profile data in Persistent storage rather than Instance storage.
@@ -203,7 +205,7 @@ const PENDING_UPGRADE_SEQ: Symbol = symbol_short!("PEND_UPS");
 pub struct FeeProposal {
     pub new_fee_bips: u32,
     pub new_treasury_address: Address,
-    pub proposed_at: u64, // ledger sequence
+    pub proposed_at: u64, // ledger timestamp (Unix seconds)
     pub proposer: Address,
 }
 
@@ -3374,7 +3376,7 @@ impl GameContract {
         let proposal = FeeProposal {
             new_fee_bips,
             new_treasury_address,
-            proposed_at: env.ledger().sequence() as u64,
+            proposed_at: env.ledger().timestamp(),
             proposer: proposer.clone(),
         };
 
@@ -3414,6 +3416,7 @@ impl GameContract {
     /// - [`ContractError::NotASigner`]    — `signer` is not in the signer set.
     /// - [`ContractError::Unauthorized`]  — Multi-sig has not been configured.
     /// - [`ContractError::NoProposal`]    — No pending proposal exists.
+    /// - [`ContractError::FeeProposalExpired`] — Proposal is past `FEE_PROPOSAL_LIFETIME_SECS`.
     /// - [`ContractError::AlreadyApproved`] — `signer` has already approved this proposal.
     ///
     /// # Events
@@ -3436,6 +3439,14 @@ impl GameContract {
             .instance()
             .get(&PENDING_FEE_PROPOSAL)
             .ok_or(ContractError::NoProposal)?;
+
+        if env.ledger().timestamp()
+            >= proposal
+                .proposed_at
+                .saturating_add(FEE_PROPOSAL_LIFETIME_SECS)
+        {
+            return Err(ContractError::FeeProposalExpired);
+        }
 
         signer.require_auth();
 
@@ -3536,11 +3547,41 @@ impl GameContract {
         Ok(())
     }
 
+    /// Clear an expired fee proposal. Callable by anyone.
+    ///
+    /// Emits `("multisig", "expired") → proposer`.
+    pub fn clear_expired_fee_proposal(env: Env) -> Result<(), ContractError> {
+        Self::check_not_paused(&env);
+        let proposal: FeeProposal = env
+            .storage()
+            .instance()
+            .get(&PENDING_FEE_PROPOSAL)
+            .ok_or(ContractError::NoProposal)?;
+
+        if env.ledger().timestamp()
+            < proposal
+                .proposed_at
+                .saturating_add(FEE_PROPOSAL_LIFETIME_SECS)
+        {
+            return Err(ContractError::FeeProposalNotExpired);
+        }
+
+        env.storage().instance().remove(&PENDING_FEE_PROPOSAL);
+        env.storage().instance().remove(&FEE_PROPOSAL_APPROVALS);
+
+        env.events().publish(
+            (symbol_short!("multisig"), symbol_short!("expired")),
+            proposal.proposer,
+        );
+
+        Ok(())
+    }
+
     /// Return the pending fee proposal, if one exists.
     ///
     /// # Returns
     /// `Some(FeeProposal)` — the proposal with its `new_fee_bips`,
-    /// `new_treasury_address`, `proposed_at` ledger sequence, and `proposer`.
+    /// `new_treasury_address`, `proposed_at` ledger timestamp, and `proposer`.
     /// `None` — no proposal is currently pending.
     pub fn get_fee_proposal(env: Env) -> Option<FeeProposal> {
         env.storage().instance().get(&PENDING_FEE_PROPOSAL)

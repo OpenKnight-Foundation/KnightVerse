@@ -407,7 +407,6 @@ pub async fn abandon_game(
     security(("jwt_auth" = [])),
     tag = "Games"
 )]
-#[post("/import")]
 pub async fn import_game(
     req: HttpRequest,
     payload: Json<ImportGameRequest>,

@@ -223,6 +223,9 @@ fn test_version() {
     let contract_id = env.register_contract(None, crate::ReferralSplitter);
     let client = crate::ReferralSplitterClient::new(&env, &contract_id);
     let admin = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
-    client.initialize(&admin);
-    assert_eq!(client.version(), soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION")));
+    client.initialize(&admin, &1_000u32);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
 }

@@ -67,6 +67,13 @@ pub async fn invalidate_leaderboard_cache(redis_pool: &Pool) {
     let _: redis::RedisResult<()> = redis::cmd("DEL").arg(keys).query_async(&mut conn).await;
 }
 
+fn etag_for(body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("W/\"{}\"", &digest[..16])
+}
+
 #[utoipa::path(
     get,
     path = "/v1/leaderboard",
@@ -81,13 +88,6 @@ pub async fn invalidate_leaderboard_cache(redis_pool: &Pool) {
     ),
     tag = "Leaderboard"
 )]
-fn etag_for(body: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(body.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    format!("W/\"{}\"", &digest[..16])
-}
-
 #[get("")]
 pub async fn get_leaderboard(
     req: HttpRequest,

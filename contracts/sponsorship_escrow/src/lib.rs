@@ -151,6 +151,11 @@ pub struct SponsorshipEscrowContract;
 
 #[contractimpl]
 impl SponsorshipEscrowContract {
+    /// Contract crate version, sourced from the compiled WASM.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Initialize the contract with a designated admin address.
     pub fn initialize(env: Env, admin: Address) {
         admin::initialize(&env, &admin, EscrowError::AlreadyInitialized);

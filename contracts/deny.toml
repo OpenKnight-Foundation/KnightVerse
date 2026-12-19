@@ -5,6 +5,14 @@ ignore = [
   # No maintained upgrade path is available in the pinned soroban-sdk 21.x line.
   # Review when upgrading soroban-sdk.
   "RUSTSEC-2024-0436",
+  # crypto-bigint 0.5 and curve25519-dalek 4 are pinned by soroban-env-host
+  # (soroban-sdk 21.x); the patched releases are semver-incompatible majors.
+  # They are only used by the native test host, not inside the WASM contracts.
+  # Review when upgrading soroban-sdk.
+  "RUSTSEC-2026-0387",
+  "RUSTSEC-2026-0620",
+  # chrono "unmaintained" notice, transitive via soroban test tooling.
+  "RUSTSEC-2026-0543",
 ]
 
 [licenses]

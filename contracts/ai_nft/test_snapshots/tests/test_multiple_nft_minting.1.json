@@ -333,6 +333,14 @@
                       },
                       {
                         "key": {
+                          "symbol": "LIVE_SUP"
+                        },
+                        "val": {
+                          "u64": 2
+                        }
+                      },
+                      {
+                        "key": {
                           "symbol": "METADATA"
                         },
                         "val": {

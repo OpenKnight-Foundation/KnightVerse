@@ -11,6 +11,10 @@ or payment entry point and does not store or pay royalties. A transfer changes
 the NFT owner without a payment. The original minter is recorded separately
 from the current owner.
 
+`mint` and `update_metadata` limit `personality_traits` to 1,024 UTF-8 bytes.
+Longer values are rejected with `PersonalityTraitsTooLong` before they are
+stored.
+
 ## Collection metadata (SC-135, #1748)
 
 `initialize_with_metadata(admin, name, symbol, base_uri)` records the

@@ -313,6 +313,62 @@ fn test_dispute_opens_arbitration_and_fallback_windows() {
 }
 
 #[test]
+fn test_open_disputes_for_tracks_only_outstanding_votes() {
+    let ctx = setup();
+    let match_ids = [60u64, 61u64, 62u64];
+    for match_id in match_ids {
+        create_default_escrow(&ctx, match_id);
+        fund_default_escrow(&ctx, match_id);
+        dispute_default_escrow(&ctx, match_id);
+    }
+
+    let page = client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50);
+    assert_eq!(page.len(), 3);
+    assert_eq!(page.get(0), 60);
+    assert_eq!(page.get(1), 61);
+    assert_eq!(page.get(2), 62);
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.arbiter_1, &1, &1).get(0),
+        61
+    );
+
+    client(&ctx).vote(&60, &ctx.arbiter_1, &VoteChoice::PlayerA);
+    let page = client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.get(0), 61);
+
+    client(&ctx).replace_arbiter(&61, &ctx.admin, &ctx.arbiter_2, &ctx.outsider);
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.arbiter_2, &0, &50).len(),
+        2
+    );
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.outsider, &0, &50).get(0),
+        61
+    );
+
+    client(&ctx).vote(&60, &ctx.arbiter_2, &VoteChoice::PlayerA);
+    client(&ctx).resolve_dispute(&60, &ctx.player_a);
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.arbiter_3, &0, &50).len(),
+        2
+    );
+
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + FALLBACK_TIMEOUT_SECS);
+    client(&ctx).execute_fallback(&62, &ctx.outsider);
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50).len(),
+        1
+    );
+    assert_eq!(
+        client(&ctx).open_disputes_for(&ctx.arbiter_3, &0, &50).get(0),
+        61
+    );
+}
+
+#[test]
 fn test_replace_unresponsive_arbiter_before_voting() {
     let ctx = setup();
     let match_id = 40u64;

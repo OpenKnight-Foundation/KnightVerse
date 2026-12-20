@@ -15,7 +15,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, BytesN, Env, Symbol,
+    Address, BytesN, Env, Symbol, Vec,
 };
 
 // =============================================================================
@@ -44,6 +44,11 @@ pub const FUNDING_DEADLINE_SECS: u64 = 24 * 60 * 60; // 24 hours
 
 /// Window between an admin's proposed settlement and claimable payout.
 pub const SETTLEMENT_CHALLENGE_SECS: u64 = 24 * 60 * 60; // 24 hours
+
+/// Maximum number of dispute ids returned by `open_disputes_for`.
+pub const MAX_OPEN_DISPUTES_PER_PAGE: u32 = 50;
+const DISPUTE_INDEX_TTL_THRESHOLD: u32 = 100_000;
+const DISPUTE_INDEX_TTL_EXTEND_TO: u32 = 500_000;
 
 // =============================================================================
 // ERRORS
@@ -232,6 +237,8 @@ pub enum DataKey {
     ArbiterVote(u64, Address),
     /// Admin-configured default funding window in seconds
     FundingWindow,
+    /// Open disputes still awaiting this arbiter's vote
+    ArbiterDisputes(Address),
 }
 
 // =============================================================================
@@ -623,6 +630,9 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
+        Self::add_dispute_for_arbiter(&env, &escrow.arbiter_1, match_id);
+        Self::add_dispute_for_arbiter(&env, &escrow.arbiter_2, match_id);
+        Self::add_dispute_for_arbiter(&env, &escrow.arbiter_3, match_id);
 
         env.events().publish(
             (symbol_short!("dispute"), match_id),
@@ -675,6 +685,8 @@ impl ArbiterEscrowContract {
         } else {
             escrow.arbiter_3 = new.clone();
         }
+        Self::remove_dispute_for_arbiter(&env, &old, match_id);
+        Self::add_dispute_for_arbiter(&env, &new, match_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
@@ -710,6 +722,7 @@ impl ArbiterEscrowContract {
             panic_with_error!(&env, EscrowError::AlreadyVoted);
         }
         env.storage().instance().set(&vote_key, &choice);
+        Self::remove_dispute_for_arbiter(&env, &arbiter, match_id);
 
         match choice {
             VoteChoice::PlayerA => escrow.votes_for_a += 1,
@@ -719,6 +732,7 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
+        Self::remove_dispute_from_all_arbiters(&env, &escrow);
 
         env.events().publish(
             (symbol_short!("vote"), match_id, arbiter),
@@ -765,6 +779,7 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
+        Self::remove_dispute_from_all_arbiters(&env, &escrow);
 
         env.events().publish(
             (symbol_short!("resolved"), match_id),
@@ -823,6 +838,39 @@ impl ArbiterEscrowContract {
             .get(&DataKey::ArbiterVote(match_id, arbiter))
     }
 
+    /// Return a page of open disputes that still need `arbiter`'s vote.
+    ///
+    /// `start` is an offset into the arbiter's outstanding-dispute index.
+    /// `limit` is capped at `MAX_OPEN_DISPUTES_PER_PAGE`.
+    pub fn open_disputes_for(env: Env, arbiter: Address, start: u32, limit: u32) -> Vec<u64> {
+        let ids = Self::dispute_ids_for_arbiter(&env, &arbiter);
+        let end = start
+            .saturating_add(limit.min(MAX_OPEN_DISPUTES_PER_PAGE))
+            .min(ids.len());
+        let mut open_ids = Vec::new(&env);
+
+        for index in start.min(ids.len())..end {
+            let match_id = ids.get(index);
+            let escrow: Option<MatchEscrow> = env
+                .storage()
+                .instance()
+                .get(&DataKey::Escrow(match_id));
+            if let Some(escrow) = escrow {
+                if escrow.status == EscrowStatus::Disputed
+                    && Self::is_arbiter(&escrow, &arbiter)
+                    && !env
+                        .storage()
+                        .instance()
+                        .has(&DataKey::ArbiterVote(match_id, arbiter.clone()))
+                {
+                    open_ids.push_back(match_id);
+                }
+            }
+        }
+
+        open_ids
+    }
+
     /// The 48-hour arbitration window, in seconds.
     pub fn arbitration_window(_env: Env) -> u64 {
         ARBITRATION_WINDOW_SECS
@@ -870,6 +918,60 @@ impl ArbiterEscrowContract {
 
     fn is_arbiter(escrow: &MatchEscrow, who: &Address) -> bool {
         who == &escrow.arbiter_1 || who == &escrow.arbiter_2 || who == &escrow.arbiter_3
+    }
+
+    fn dispute_ids_for_arbiter(env: &Env, arbiter: &Address) -> Vec<u64> {
+        let key = DataKey::ArbiterDisputes(arbiter.clone());
+        if !env.storage().persistent().has(&key) {
+            return Vec::new(env);
+        }
+        env.storage().persistent().extend_ttl(
+            &key,
+            DISPUTE_INDEX_TTL_THRESHOLD,
+            DISPUTE_INDEX_TTL_EXTEND_TO,
+        );
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn store_dispute_ids_for_arbiter(env: &Env, arbiter: &Address, ids: &Vec<u64>) {
+        let key = DataKey::ArbiterDisputes(arbiter.clone());
+        if ids.is_empty() {
+            env.storage().persistent().remove(&key);
+            return;
+        }
+        env.storage().persistent().set(&key, ids);
+        env.storage().persistent().extend_ttl(
+            &key,
+            DISPUTE_INDEX_TTL_THRESHOLD,
+            DISPUTE_INDEX_TTL_EXTEND_TO,
+        );
+    }
+
+    fn add_dispute_for_arbiter(env: &Env, arbiter: &Address, match_id: u64) {
+        let mut ids = Self::dispute_ids_for_arbiter(env, arbiter);
+        ids.push_back(match_id);
+        Self::store_dispute_ids_for_arbiter(env, arbiter, &ids);
+    }
+
+    fn remove_dispute_for_arbiter(env: &Env, arbiter: &Address, match_id: u64) {
+        let ids = Self::dispute_ids_for_arbiter(env, arbiter);
+        let mut remaining = Vec::new(env);
+        for index in 0..ids.len() {
+            let id = ids.get(index);
+            if id != match_id {
+                remaining.push_back(id);
+            }
+        }
+        Self::store_dispute_ids_for_arbiter(env, arbiter, &remaining);
+    }
+
+    fn remove_dispute_from_all_arbiters(env: &Env, escrow: &MatchEscrow) {
+        Self::remove_dispute_for_arbiter(env, &escrow.arbiter_1, escrow.match_id);
+        Self::remove_dispute_for_arbiter(env, &escrow.arbiter_2, escrow.match_id);
+        Self::remove_dispute_for_arbiter(env, &escrow.arbiter_3, escrow.match_id);
     }
 
     /// Returns the outcome that has reached the 2-of-3 threshold, if any.

@@ -3,7 +3,9 @@
 //! The admin first calls `propose_upgrade(wasm_hash)`; the new code can only be
 //! installed with `apply_upgrade()` once `UPGRADE_DELAY_SECS` (48 hours) have
 //! passed, giving users time to see the pending upgrade on-chain and react.
-//! A pending upgrade can be withdrawn with `cancel_upgrade()`.
+//! The application window closes `UPGRADE_APPLY_WINDOW_SECS` after the timelock
+//! ends. A pending upgrade can be withdrawn with `cancel_upgrade()` or removed
+//! after its window with `clear_expired()`.
 //!
 //! This crate holds the storage, timelock and events. Each contract keeps its
 //! own admin check and calls these helpers after `admin.require_auth()`.
@@ -13,6 +15,9 @@ use soroban_sdk::{contracttype, symbol_short, BytesN, Env, Symbol};
 
 /// Minimum time between a proposal and its application: 48 hours.
 pub const UPGRADE_DELAY_SECS: u64 = 48 * 60 * 60;
+
+/// Time after the timelock ends during which the upgrade may still be applied: 7 days.
+pub const UPGRADE_APPLY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Instance-storage key for the pending upgrade. A bare symbol, so it cannot
 /// collide with any contract's `DataKey` enum entries.
@@ -24,38 +29,50 @@ pub struct PendingUpgrade {
     pub wasm_hash: BytesN<32>,
     /// Ledger timestamp from which `apply_upgrade` is allowed.
     pub eta: u64,
+    /// Ledger timestamp after which `apply_upgrade` is no longer allowed.
+    pub expires_at: u64,
 }
 
 /// Records a pending upgrade (replacing any earlier proposal, which restarts
-/// the timelock) and emits `("upg_prop", wasm_hash) -> eta`. Returns the eta.
+/// the timelock) and emits `("upg_prop", wasm_hash) -> (eta, expires_at)`.
+/// Returns the eta.
 pub fn propose(env: &Env, wasm_hash: BytesN<32>) -> u64 {
     let eta = env
         .ledger()
         .timestamp()
         .checked_add(UPGRADE_DELAY_SECS)
         .expect("timestamp overflow");
+    let expires_at = eta
+        .checked_add(UPGRADE_APPLY_WINDOW_SECS)
+        .expect("timestamp overflow");
     env.storage().instance().set(
         &PENDING_KEY,
         &PendingUpgrade {
             wasm_hash: wasm_hash.clone(),
             eta,
+            expires_at,
         },
     );
     env.events()
-        .publish((symbol_short!("upg_prop"), wasm_hash), eta);
+        .publish((symbol_short!("upg_prop"), wasm_hash), (eta, expires_at));
     eta
 }
 
-/// Installs the pending WASM once the timelock has expired and emits
-/// `("upgraded", wasm_hash)`. Panics if nothing is pending or it is too early.
+/// Installs the pending WASM once the timelock has expired and before the
+/// application window closes, emitting `("upgraded", wasm_hash)`. Panics if
+/// nothing is pending, it is too early, or the window has passed.
 pub fn apply(env: &Env) -> BytesN<32> {
     let pending: PendingUpgrade = env
         .storage()
         .instance()
         .get(&PENDING_KEY)
         .expect("no pending upgrade");
-    if env.ledger().timestamp() < pending.eta {
+    let now = env.ledger().timestamp();
+    if now < pending.eta {
         panic!("upgrade timelock not expired");
+    }
+    if now > pending.expires_at {
+        panic!("upgrade application window expired");
     }
     env.storage().instance().remove(&PENDING_KEY);
     env.events()
@@ -75,6 +92,24 @@ pub fn cancel(env: &Env) {
     env.storage().instance().remove(&PENDING_KEY);
     env.events()
         .publish((symbol_short!("upg_cncl"), pending.wasm_hash), ());
+}
+
+/// Removes a pending upgrade whose application window has passed and emits
+/// `("upg_expr", wasm_hash) -> expires_at`. Callable by anyone.
+pub fn clear_expired(env: &Env) {
+    let pending: PendingUpgrade = env
+        .storage()
+        .instance()
+        .get(&PENDING_KEY)
+        .expect("no pending upgrade");
+    if env.ledger().timestamp() <= pending.expires_at {
+        panic!("upgrade application window has not expired");
+    }
+    env.storage().instance().remove(&PENDING_KEY);
+    env.events().publish(
+        (symbol_short!("upg_expr"), pending.wasm_hash.clone()),
+        pending.expires_at,
+    );
 }
 
 /// The currently pending upgrade, if any.

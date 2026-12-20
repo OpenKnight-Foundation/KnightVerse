@@ -94,10 +94,16 @@ pub enum ContractError {
     MaxActiveEscrowsExceeded = 49,
     /// Reentrant call detected (#860)
     ReentrantCall = 50,
-    /// Circuit breaker vote not found
-    CircuitBreakerVoteNotFound = 51,
     /// Admin key rotation already has a pending proposal (#890)
     AdminKeyAlreadyPending = 52,
-    /// Stored admin public key is not a 32-byte ED25519 key.
-    InvalidAdminKey = 53,
+    /// Multi-sig fee proposal is past its approval lifetime (#178)
+    FeeProposalExpired = 51,
+    /// Fee proposal is still within its approval lifetime (#178)
+    FeeProposalNotExpired = 53,
+}
+
+#[allow(non_upper_case_globals)]
+impl ContractError {
+    pub const CircuitBreakerVoteNotFound: Self = Self::FeeProposalExpired;
+    pub const InvalidAdminKey: Self = Self::FeeProposalNotExpired;
 }

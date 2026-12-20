@@ -6,7 +6,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::{OsRng, StdRng};
 use rand::{Rng, SeedableRng};
 use soroban_sdk::token::StellarAssetClient;
-use soroban_sdk::{Address, Bytes, BytesN, Env, Map, Vec, testutils::Address as _};
+use soroban_sdk::{
+    Address, Bytes, BytesN, Env, Map, Vec,
+    testutils::{Address as _, Ledger as _},
+};
 
 /// Helper: seed a completed game directly into contract storage, bypassing
 /// token transfers and auth checks.  Returns the game_id (always 1).
@@ -681,6 +684,94 @@ fn test_multisig_invalid_threshold_rejected() {
     // threshold = 0 must fail
     let res2 = client.try_configure_multisig(&admin, &signers, &0u32);
     assert!(res2.is_err());
+}
+
+#[test]
+fn test_multisig_expired_proposal_cannot_be_approved() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GameContract);
+    let client = GameContractClient::new(&env, &contract_id);
+    let (admin, _) = init_contract(&env, &contract_id);
+
+    let t0 = 1_700_000_000u64;
+    env.ledger().set_timestamp(t0);
+
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer1.clone());
+    signers.push_back(signer2.clone());
+    signers.push_back(signer3.clone());
+    client.configure_multisig(&admin, &signers, &2u32);
+
+    let new_treasury = Address::generate(&env);
+    client.propose_fee_change(&signer1, &50u32, &new_treasury);
+    assert_eq!(client.get_fee_proposal().unwrap().proposed_at, t0);
+
+    env.ledger().set_timestamp(t0 + FEE_PROPOSAL_LIFETIME_SECS);
+    let res = client.try_approve_fee_proposal(&signer2);
+    assert_eq!(res, Err(Ok(ContractError::FeeProposalExpired)));
+    assert!(client.get_fee_proposal().is_some());
+}
+
+#[test]
+fn test_multisig_fresh_proposal_can_be_approved_with_ledger_time() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GameContract);
+    let client = GameContractClient::new(&env, &contract_id);
+    let (admin, _) = init_contract(&env, &contract_id);
+
+    let t0 = 1_700_000_000u64;
+    env.ledger().set_timestamp(t0);
+
+    let signer1 = Address::generate(&env);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer1.clone());
+    signers.push_back(signer2.clone());
+    signers.push_back(signer3.clone());
+    client.configure_multisig(&admin, &signers, &2u32);
+
+    let new_treasury = Address::generate(&env);
+    client.propose_fee_change(&signer1, &75u32, &new_treasury);
+    env.ledger()
+        .set_timestamp(t0 + FEE_PROPOSAL_LIFETIME_SECS - 1);
+
+    assert!(client.approve_fee_proposal(&signer2));
+    assert!(client.get_fee_proposal().is_none());
+}
+
+#[test]
+fn test_multisig_expired_proposal_can_be_cleared_by_anyone() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GameContract);
+    let client = GameContractClient::new(&env, &contract_id);
+    let (admin, _) = init_contract(&env, &contract_id);
+
+    let t0 = 1_700_000_000u64;
+    env.ledger().set_timestamp(t0);
+
+    let signer1 = Address::generate(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer1.clone());
+    client.configure_multisig(&admin, &signers, &1u32);
+
+    let new_treasury = Address::generate(&env);
+    client.propose_fee_change(&signer1, &10u32, &new_treasury);
+
+    let fresh = client.try_clear_expired_fee_proposal();
+    assert_eq!(fresh, Err(Ok(ContractError::FeeProposalNotExpired)));
+
+    env.ledger().set_timestamp(t0 + FEE_PROPOSAL_LIFETIME_SECS);
+    env.set_auths(&[]);
+    client.clear_expired_fee_proposal();
+    assert!(client.get_fee_proposal().is_none());
+    assert_eq!(client.get_approval_count(), 0u32);
 }
 
 // ── Issue #534: Move Sequence Unit Tests ──────────────────────────────────────

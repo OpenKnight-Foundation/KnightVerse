@@ -957,7 +957,7 @@ pub use pool_interface::*;
 impl YieldStakingContract {
     /// Admin only. Records `wasm_hash` as the pending upgrade (restarting the
     /// timelock if one was already pending) and returns the timestamp from
-    /// which it can be applied. Emits `("upg_prop", wasm_hash) -> eta`.
+    /// which it can be applied. Emits `("upg_prop", wasm_hash) -> (eta, expires_at)`.
     pub fn propose_upgrade(env: Env, wasm_hash: soroban_sdk::BytesN<32>) -> u64 {
         sc105_admin(&env).require_auth();
         upgrade_timelock::propose(&env, wasm_hash)
@@ -979,6 +979,10 @@ impl YieldStakingContract {
     /// The pending upgrade and the time it becomes applicable, if any.
     pub fn pending_upgrade(env: Env) -> Option<upgrade_timelock::PendingUpgrade> {
         upgrade_timelock::pending(&env)
+    }
+
+    pub fn clear_expired_upgrade(env: Env) {
+        upgrade_timelock::clear_expired(&env);
     }
 }
 

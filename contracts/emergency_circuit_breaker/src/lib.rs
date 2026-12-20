@@ -828,6 +828,7 @@ mod test {
             Some(PendingAdmin {
                 candidate: new_admin.clone(),
                 effective_at,
+                expires_at: effective_at + common::two_step::ACCEPTANCE_WINDOW_SECS,
             })
         );
 

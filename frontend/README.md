@@ -126,3 +126,33 @@ See [.env.example](./.env.example) for all configurable environment variables. T
 - [Next.js Documentation](https://nextjs.org/docs)
 - [Stellar Developer Docs](https://developers.stellar.org/)
 - [Soroban Smart Contracts](https://soroban.stellar.org/)
+
+## Optional board and chart bundles
+
+The 2D board is imported eagerly. Only the selected 3D renderer and chart
+components use `next/dynamic` with `ssr: false` and lightweight loading
+placeholders. Keep chart data imports type-only so they cannot pull Recharts
+back into the initial route bundle. Dashboard charts already use this boundary;
+review, profile, and public-player charts follow it too.
+
+Frontend CI checks `bundle-budgets.json` against `.next/app-build-manifest.json`
+after `npm run build`. These limits sum **uncompressed JavaScript bytes / 1024**
+for each manifest entry; they are not the compressed figures in Next's build
+summary. FE-214 measurements against upstream `8cc9a823`:
+
+| Manifest entry | Before (KiB) | After (KiB) | Budget (KiB) |
+| --- | ---: | ---: | ---: |
+| `/game/[id]/review/page` | 1101.3 | 708.7 | 820 |
+| `/profile/page` | 1564.5 | 1192.1 | 1380 |
+| `/player/[username]/page` | 1471.5 | 1099.1 | 1260 |
+
+The corresponding Next build-summary first loads are 347 -> 226 kB,
+475 -> 360 kB, and 444 -> 329 kB. `/play` stays at 355 kB while its main 2D
+board no longer requires a separate dynamic import.
+
+When checking a production build, inspect **all** app-manifest entries,
+including layouts, and `.next/react-loadable-manifest.json`: the Recharts
+implementation and 3D-board chunks should appear only in the latter's optional
+imports, not any initial entry. Three.js itself is an existing optional runtime
+peer and is not installed by this lockfile; this change does not claim to remove
+an installed Three.js bundle or enable the unfinished optional renderer.

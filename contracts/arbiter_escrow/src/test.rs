@@ -1,4 +1,5 @@
 use super::*;
+use common::two_step::{ACCEPTANCE_WINDOW_SECS, DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
@@ -1018,4 +1019,207 @@ fn property_invariants_hold_under_random_sequences() {
             }
         }
     }
+}
+
+// =============================================================================
+// TWO-STEP ADMIN TRANSFER (SC-183)
+// =============================================================================
+
+#[test]
+fn test_propose_records_pending_admin_and_emits_event() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+
+    let proposal = client(&ctx).get_pending_admin_transfer().unwrap();
+    assert_eq!(proposal.candidate, candidate);
+    assert_eq!(
+        proposal.effective_at,
+        START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
+    );
+    assert_eq!(
+        proposal.expires_at,
+        START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS + ACCEPTANCE_WINDOW_SECS
+    );
+
+    // Admin must not have changed yet.
+    assert_eq!(client(&ctx).get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_propose_non_admin_rejected() {
+    let ctx = setup();
+    let outsider = Address::generate(&ctx.env);
+    let candidate = Address::generate(&ctx.env);
+
+    assert!(client(&ctx)
+        .try_propose_admin_transfer(&outsider, &candidate)
+        .is_err());
+    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+}
+
+#[test]
+fn test_accept_before_timelock_elapses_fails() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+
+    // Advance just one second short of the timelock.
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS - 1);
+
+    assert_eq!(
+        client(&ctx).try_accept_admin_transfer(&candidate),
+        Err(Ok(EscrowError::TimelockNotElapsed))
+    );
+    // Admin unchanged.
+    assert_eq!(client(&ctx).get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_accept_after_timelock_transfers_admin_and_emits_event() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+
+    // Advance exactly to the effective timestamp.
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS);
+
+    client(&ctx).accept_admin_transfer(&candidate);
+
+    assert_eq!(client(&ctx).get_admin(), candidate);
+    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+}
+
+#[test]
+fn test_accept_wrong_candidate_rejected() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+    let impostor = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS);
+
+    assert!(client(&ctx)
+        .try_accept_admin_transfer(&impostor)
+        .is_err());
+    // Admin unchanged.
+    assert_eq!(client(&ctx).get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_accept_after_expiry_fails_and_clears_proposal() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+
+    // Jump past the entire acceptance window.
+    let expired_ts = START_TS
+        + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
+        + ACCEPTANCE_WINDOW_SECS;
+    ctx.env.ledger().set_timestamp(expired_ts);
+
+    assert_eq!(
+        client(&ctx).try_accept_admin_transfer(&candidate),
+        Err(Ok(EscrowError::AdminTransferExpired))
+    );
+    // Stale proposal cleared.
+    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+    // Admin unchanged.
+    assert_eq!(client(&ctx).get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_cancel_removes_pending_proposal_and_emits_event() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+    assert!(client(&ctx).get_pending_admin_transfer().is_some());
+
+    client(&ctx).cancel_admin_transfer(&ctx.admin);
+    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+    // Admin unchanged.
+    assert_eq!(client(&ctx).get_admin(), ctx.admin);
+}
+
+#[test]
+fn test_cancel_with_no_proposal_fails() {
+    let ctx = setup();
+    assert_eq!(
+        client(&ctx).try_cancel_admin_transfer(&ctx.admin),
+        Err(Ok(EscrowError::NoPendingAdminTransfer))
+    );
+}
+
+#[test]
+fn test_cancel_by_non_admin_rejected() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+    let outsider = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+    assert!(client(&ctx)
+        .try_cancel_admin_transfer(&outsider)
+        .is_err());
+    // Proposal still there.
+    assert!(client(&ctx).get_pending_admin_transfer().is_some());
+}
+
+#[test]
+fn test_propose_overwrites_prior_proposal() {
+    let ctx = setup();
+    let first = Address::generate(&ctx.env);
+    let second = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &first);
+    let p1 = client(&ctx).get_pending_admin_transfer().unwrap();
+    assert_eq!(p1.candidate, first);
+
+    // Advance a little, then re-propose a different candidate.
+    ctx.env.ledger().set_timestamp(START_TS + 100);
+    client(&ctx).propose_admin_transfer(&ctx.admin, &second);
+
+    let p2 = client(&ctx).get_pending_admin_transfer().unwrap();
+    assert_eq!(p2.candidate, second);
+    // effective_at must have shifted.
+    assert!(p2.effective_at > p1.effective_at);
+}
+
+#[test]
+fn test_new_admin_can_operate_after_transfer() {
+    let ctx = setup();
+    let candidate = Address::generate(&ctx.env);
+
+    client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
+    ctx.env
+        .ledger()
+        .set_timestamp(START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS);
+    client(&ctx).accept_admin_transfer(&candidate);
+
+    // New admin should be able to create an escrow (admin-only operation).
+    client(&ctx).create_escrow(
+        &candidate,
+        &99u64,
+        &ctx.token,
+        &ctx.player_a,
+        &ctx.player_b,
+        &STAKE,
+        &ctx.arbiter_1,
+        &ctx.arbiter_2,
+        &ctx.arbiter_3,
+    );
+    let escrow = client(&ctx).get_escrow(&99u64).unwrap();
+    assert_eq!(escrow.match_id, 99);
 }

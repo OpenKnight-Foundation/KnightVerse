@@ -55,7 +55,6 @@ export default function RecentMatches({ data }: RecentMatchesProps) {
 
   return (
     <section
-      role="region"
       aria-label="Recent matches"
       className="rounded-xl border border-gray-700/30 bg-gray-800/40 p-6 shadow-lg shadow-black/10"
     >

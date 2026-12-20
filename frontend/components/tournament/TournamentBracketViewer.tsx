@@ -12,6 +12,9 @@ import React, {
 } from "react";
 import { FaTrophy, FaChessKnight, FaEye } from "react-icons/fa";
 
+/* eslint-disable jsx-a11y/no-noninteractive-element-interactions -- The bracket canvas is the intentional pointer drag surface. */
+/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- The bracket canvas is focusable for accessible interaction. */
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 // Lifecycle of a single match. "Pending" and "Upcoming" are styled identically;
@@ -517,6 +520,9 @@ function BracketCanvas({
           when something else triggers a render (panning does). */}
       <div
         ref={containerRef}
+        role="region"
+        aria-label="Tournament bracket canvas"
+        tabIndex={0}
         className="relative overflow-hidden rounded-xl border border-gray-800 bg-gray-950"
         style={{
           height: 480,

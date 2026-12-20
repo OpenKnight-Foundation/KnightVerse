@@ -741,6 +741,7 @@ const ChessboardComponent: React.FC<ChessboardComponentProps> = ({
         ref={boardRef}
         className="chessboard-container w-full mx-auto relative"
         role="grid"
+        tabIndex={0}
         aria-label={
           ariaLabel ||
           `Chess board, ${orientation === "white" ? "White" : "Black"} perspective`

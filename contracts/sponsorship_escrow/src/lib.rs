@@ -1,8 +1,13 @@
 #![no_std]
 
+use common::{admin, pause, ttl, two_step};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
     Address, Env, Symbol, Vec,
+};
+
+pub use common::two_step::{
+    PendingAdmin, DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS as ADMIN_TRANSFER_TIMELOCK_SECS,
 };
 
 /// Structured error codes for SponsorshipEscrowContract.
@@ -52,6 +57,13 @@ pub enum EscrowError {
     MilestoneNotFound = 20,
     /// Recipient address is invalid
     InvalidRecipient = 21,
+    /// No pending admin transfer exists
+    NoPendingAdminTransfer = 22,
+    /// Timelock has not elapsed for pending admin transfer
+    TimelockNotElapsed = 23,
+    /// Caller is not the pending admin candidate
+    InvalidAdminCandidate = 24,
+    AdminTransferExpired = 25,
 }
 
 /// Lifecycle statuses of a tournament escrow.
@@ -122,8 +134,6 @@ pub struct Tournament {
 /// Storage data keys for the contract.
 #[contracttype]
 pub enum DataKey {
-    Admin,
-    Paused,
     Tournament(u64),
     MilestoneInput(u64, u32),
     MilestoneState(u64, u32),
@@ -142,14 +152,15 @@ pub struct SponsorshipEscrowContract;
 
 #[contractimpl]
 impl SponsorshipEscrowContract {
+    /// Contract crate version, sourced from the compiled WASM.
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Initialize the contract with a designated admin address.
     pub fn initialize(env: Env, admin: Address) {
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, EscrowError::AlreadyInitialized);
-        }
-
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Paused, &false);
+        admin::initialize(&env, &admin, EscrowError::AlreadyInitialized);
+        pause::initialize(&env);
     }
 
     // =========================================================================
@@ -158,38 +169,54 @@ impl SponsorshipEscrowContract {
 
     /// Pause the contract, blocking state-changing escrow operations.
     pub fn pause(env: Env, caller: Address) {
-        caller.require_auth();
-        Self::check_admin(&env, &caller);
-
-        if Self::is_paused(&env) {
-            panic_with_error!(&env, EscrowError::AlreadyPaused);
-        }
-
-        env.storage().instance().set(&DataKey::Paused, &true);
-        env.events().publish((symbol_short!("paused"),), caller);
+        pause::pause(
+            &env,
+            &caller,
+            EscrowError::Unauthorized,
+            EscrowError::AlreadyPaused,
+        );
     }
 
     /// Unpause the contract, restoring normal operations.
     pub fn unpause(env: Env, caller: Address) {
-        caller.require_auth();
-        Self::check_admin(&env, &caller);
-
-        if !Self::is_paused(&env) {
-            panic_with_error!(&env, EscrowError::NotPaused);
-        }
-
-        env.storage().instance().set(&DataKey::Paused, &false);
-        env.events().publish((symbol_short!("unpaused"),), caller);
+        pause::unpause(
+            &env,
+            &caller,
+            EscrowError::Unauthorized,
+            EscrowError::NotPaused,
+        );
     }
 
-    /// Transfer contract admin role.
-    pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
-        current_admin.require_auth();
-        Self::check_admin(&env, &current_admin);
+    /// Propose a new admin. The candidate must accept after the timelock.
+    pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
+        two_step::propose(&env, &current_admin, &new_admin, EscrowError::Unauthorized);
+    }
 
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
-        env.events()
-            .publish((symbol_short!("adm_xfer"),), new_admin);
+    /// Accept a pending admin transfer. Callable even while paused.
+    pub fn accept_admin_transfer(env: Env, new_admin: Address) {
+        let _ = two_step::accept(
+            &env,
+            &new_admin,
+            EscrowError::NoPendingAdminTransfer,
+            EscrowError::InvalidAdminCandidate,
+            EscrowError::TimelockNotElapsed,
+            EscrowError::AdminTransferExpired,
+        );
+    }
+
+    /// Cancel a pending admin transfer.
+    pub fn cancel_admin_transfer(env: Env, current_admin: Address) {
+        let _ = two_step::cancel(
+            &env,
+            &current_admin,
+            EscrowError::Unauthorized,
+            EscrowError::NoPendingAdminTransfer,
+        );
+    }
+
+    /// Return the pending admin transfer, if any.
+    pub fn get_pending_admin_transfer(env: Env) -> Option<PendingAdmin> {
+        two_step::pending(&env)
     }
 
     /// Update tournament oracle address before tournament completion.
@@ -200,10 +227,10 @@ impl SponsorshipEscrowContract {
         new_oracle: Address,
     ) {
         caller.require_auth();
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, EscrowError::ContractPaused);
 
         let mut tournament = Self::get_tournament_internal(&env, tournament_id);
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = admin::get(&env).expect("Contract not initialized");
 
         if caller != tournament.organizer && caller != admin {
             panic_with_error!(&env, EscrowError::Unauthorized);
@@ -216,9 +243,7 @@ impl SponsorshipEscrowContract {
         }
 
         tournament.oracle = new_oracle.clone();
-        env.storage()
-            .instance()
-            .set(&DataKey::Tournament(tournament_id), &tournament);
+        ttl::set_persistent(&env, &DataKey::Tournament(tournament_id), &tournament);
 
         env.events().publish(
             (symbol_short!("set_orc"), tournament_id),
@@ -245,10 +270,10 @@ impl SponsorshipEscrowContract {
         milestones: Vec<MilestoneInput>,
     ) {
         organizer.require_auth();
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, EscrowError::ContractPaused);
 
         let tourn_key = DataKey::Tournament(tournament_id);
-        if env.storage().instance().has(&tourn_key) {
+        if ttl::has_persistent(&env, &tourn_key) {
             panic_with_error!(&env, EscrowError::TournamentAlreadyExists);
         }
 
@@ -268,9 +293,7 @@ impl SponsorshipEscrowContract {
                 .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidBasisPointsSum));
 
             // Store milestone config & initial state
-            env.storage()
-                .instance()
-                .set(&DataKey::MilestoneInput(tournament_id, i), &m);
+            ttl::set_persistent(&env, &DataKey::MilestoneInput(tournament_id, i), &m);
 
             let initial_state = MilestoneState {
                 stage_id: m.stage_id,
@@ -280,9 +303,11 @@ impl SponsorshipEscrowContract {
                 completed: false,
                 disbursed_ledger: 0,
             };
-            env.storage()
-                .instance()
-                .set(&DataKey::MilestoneState(tournament_id, i), &initial_state);
+            ttl::set_persistent(
+                &env,
+                &DataKey::MilestoneState(tournament_id, i),
+                &initial_state,
+            );
         }
 
         if sum_bps != TOTAL_BASIS_POINTS {
@@ -300,17 +325,21 @@ impl SponsorshipEscrowContract {
             kickoff_deadline,
         };
 
-        env.storage().instance().set(&tourn_key, &tournament);
+        ttl::set_persistent(&env, &tourn_key, &tournament);
 
         let empty_tokens: Vec<Address> = Vec::new(&env);
-        env.storage()
-            .instance()
-            .set(&DataKey::TournamentTokens(tournament_id), &empty_tokens);
+        ttl::set_persistent(
+            &env,
+            &DataKey::TournamentTokens(tournament_id),
+            &empty_tokens,
+        );
 
         let empty_sponsors: Vec<Address> = Vec::new(&env);
-        env.storage()
-            .instance()
-            .set(&DataKey::TournamentSponsors(tournament_id), &empty_sponsors);
+        ttl::set_persistent(
+            &env,
+            &DataKey::TournamentSponsors(tournament_id),
+            &empty_sponsors,
+        );
 
         env.events().publish(
             (symbol_short!("created"), tournament_id),
@@ -382,7 +411,7 @@ impl SponsorshipEscrowContract {
         amount: i128,
     ) {
         sponsor.require_auth();
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, EscrowError::ContractPaused);
 
         if amount <= 0 {
             panic_with_error!(&env, EscrowError::InvalidAmount);
@@ -399,35 +428,32 @@ impl SponsorshipEscrowContract {
 
         // Update total deposited for this token
         let total_key = DataKey::TotalDeposited(tournament_id, token.clone());
-        let current_total: i128 = env.storage().instance().get(&total_key).unwrap_or(0);
+        let current_total: i128 = ttl::get_persistent(&env, &total_key).unwrap_or(0);
         let new_total = current_total
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidAmount));
-        env.storage().instance().set(&total_key, &new_total);
+        ttl::set_persistent(&env, &total_key, &new_total);
 
         // Update remaining balance for this token
         let rem_key = DataKey::RemainingBalance(tournament_id, token.clone());
-        let current_rem: i128 = env.storage().instance().get(&rem_key).unwrap_or(0);
+        let current_rem: i128 = ttl::get_persistent(&env, &rem_key).unwrap_or(0);
         let new_rem = current_rem
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidAmount));
-        env.storage().instance().set(&rem_key, &new_rem);
+        ttl::set_persistent(&env, &rem_key, &new_rem);
 
         // Update sponsor's individual deposit for this token
         let sponsor_key = DataKey::SponsorDeposit(tournament_id, sponsor.clone(), token.clone());
-        let current_sponsor_dep: i128 = env.storage().instance().get(&sponsor_key).unwrap_or(0);
+        let current_sponsor_dep: i128 = ttl::get_persistent(&env, &sponsor_key).unwrap_or(0);
         let new_sponsor_dep = current_sponsor_dep
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidAmount));
-        env.storage().instance().set(&sponsor_key, &new_sponsor_dep);
+        ttl::set_persistent(&env, &sponsor_key, &new_sponsor_dep);
 
         // Record token in tournament's token list if not present
         let tokens_key = DataKey::TournamentTokens(tournament_id);
-        let mut tokens: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&tokens_key)
-            .unwrap_or(Vec::new(&env));
+        let mut tokens: Vec<Address> =
+            ttl::get_persistent(&env, &tokens_key).unwrap_or(Vec::new(&env));
 
         let mut token_found = false;
         for i in 0..tokens.len() {
@@ -438,16 +464,13 @@ impl SponsorshipEscrowContract {
         }
         if !token_found {
             tokens.push_back(token.clone());
-            env.storage().instance().set(&tokens_key, &tokens);
+            ttl::set_persistent(&env, &tokens_key, &tokens);
         }
 
         // Record sponsor in tournament's sponsors list if not present
         let sponsors_key = DataKey::TournamentSponsors(tournament_id);
-        let mut sponsors: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&sponsors_key)
-            .unwrap_or(Vec::new(&env));
+        let mut sponsors: Vec<Address> =
+            ttl::get_persistent(&env, &sponsors_key).unwrap_or(Vec::new(&env));
 
         let mut sponsor_found = false;
         for i in 0..sponsors.len() {
@@ -458,7 +481,7 @@ impl SponsorshipEscrowContract {
         }
         if !sponsor_found {
             sponsors.push_back(sponsor.clone());
-            env.storage().instance().set(&sponsors_key, &sponsors);
+            ttl::set_persistent(&env, &sponsors_key, &sponsors);
         }
 
         // Emit deposit event
@@ -488,7 +511,7 @@ impl SponsorshipEscrowContract {
         stage_index: u32,
         override_recipient: Option<Address>,
     ) {
-        Self::check_not_paused(&env);
+        pause::check_not_paused(&env, EscrowError::ContractPaused);
 
         let mut tournament = Self::get_tournament_internal(&env, tournament_id);
         tournament.oracle.require_auth();
@@ -508,10 +531,7 @@ impl SponsorshipEscrowContract {
         }
 
         let milestone_state_key = DataKey::MilestoneState(tournament_id, stage_index);
-        let mut milestone_state: MilestoneState = env
-            .storage()
-            .instance()
-            .get(&milestone_state_key)
+        let mut milestone_state: MilestoneState = ttl::get_persistent(&env, &milestone_state_key)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::MilestoneNotFound));
 
         if milestone_state.completed {
@@ -538,21 +558,17 @@ impl SponsorshipEscrowContract {
 
         // Execute disbursements across all deposited tokens
         let tokens_key = DataKey::TournamentTokens(tournament_id);
-        let tokens: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&tokens_key)
-            .unwrap_or(Vec::new(&env));
+        let tokens: Vec<Address> = ttl::get_persistent(&env, &tokens_key).unwrap_or(Vec::new(&env));
 
         let is_last_stage = (stage_index + 1) == tournament.total_milestones;
 
         for i in 0..tokens.len() {
             let token = tokens.get(i).unwrap();
             let total_dep_key = DataKey::TotalDeposited(tournament_id, token.clone());
-            let total_dep: i128 = env.storage().instance().get(&total_dep_key).unwrap_or(0);
+            let total_dep: i128 = ttl::get_persistent(&env, &total_dep_key).unwrap_or(0);
 
             let rem_key = DataKey::RemainingBalance(tournament_id, token.clone());
-            let rem_balance: i128 = env.storage().instance().get(&rem_key).unwrap_or(0);
+            let rem_balance: i128 = ttl::get_persistent(&env, &rem_key).unwrap_or(0);
 
             let payout_amount = if is_last_stage {
                 // Disburse full remaining balance on final stage (guarantees zero leftover dust)
@@ -572,13 +588,11 @@ impl SponsorshipEscrowContract {
 
                 // Update remaining balance & total disbursed
                 let new_rem = rem_balance - payout_amount;
-                env.storage().instance().set(&rem_key, &new_rem);
+                ttl::set_persistent(&env, &rem_key, &new_rem);
 
                 let disb_key = DataKey::TotalDisbursed(tournament_id, token.clone());
-                let total_disb: i128 = env.storage().instance().get(&disb_key).unwrap_or(0);
-                env.storage()
-                    .instance()
-                    .set(&disb_key, &(total_disb + payout_amount));
+                let total_disb: i128 = ttl::get_persistent(&env, &disb_key).unwrap_or(0);
+                ttl::set_persistent(&env, &disb_key, &(total_disb + payout_amount));
 
                 // Transfer tokens to the verified recipient
                 let token_client = token::Client::new(&env, &token);
@@ -595,9 +609,7 @@ impl SponsorshipEscrowContract {
         milestone_state.completed = true;
         milestone_state.recipient = Some(recipient.clone());
         milestone_state.disbursed_ledger = env.ledger().sequence() as u64;
-        env.storage()
-            .instance()
-            .set(&milestone_state_key, &milestone_state);
+        ttl::set_persistent(&env, &milestone_state_key, &milestone_state);
 
         // Advance tournament stage
         tournament.current_stage_index = stage_index + 1;
@@ -608,9 +620,7 @@ impl SponsorshipEscrowContract {
         }
 
         // Save updated tournament
-        env.storage()
-            .instance()
-            .set(&DataKey::Tournament(tournament_id), &tournament);
+        ttl::set_persistent(&env, &DataKey::Tournament(tournament_id), &tournament);
 
         env.events().publish(
             (symbol_short!("stg_done"), tournament_id, stage_index),
@@ -630,7 +640,7 @@ impl SponsorshipEscrowContract {
         caller.require_auth();
 
         let mut tournament = Self::get_tournament_internal(&env, tournament_id);
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = admin::get(&env).expect("Contract not initialized");
 
         if caller != tournament.organizer && caller != admin && caller != tournament.oracle {
             panic_with_error!(&env, EscrowError::Unauthorized);
@@ -643,9 +653,7 @@ impl SponsorshipEscrowContract {
         }
 
         tournament.status = TournamentStatus::Cancelled;
-        env.storage()
-            .instance()
-            .set(&DataKey::Tournament(tournament_id), &tournament);
+        ttl::set_persistent(&env, &DataKey::Tournament(tournament_id), &tournament);
 
         env.events()
             .publish((symbol_short!("cancel"), tournament_id), caller);
@@ -669,9 +677,7 @@ impl SponsorshipEscrowContract {
         }
 
         tournament.status = TournamentStatus::Cancelled;
-        env.storage()
-            .instance()
-            .set(&DataKey::Tournament(tournament_id), &tournament);
+        ttl::set_persistent(&env, &DataKey::Tournament(tournament_id), &tournament);
 
         env.events()
             .publish((symbol_short!("timeout"), tournament_id), caller);
@@ -687,11 +693,7 @@ impl SponsorshipEscrowContract {
         }
 
         let tokens_key = DataKey::TournamentTokens(tournament_id);
-        let tokens: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&tokens_key)
-            .unwrap_or(Vec::new(&env));
+        let tokens: Vec<Address> = ttl::get_persistent(&env, &tokens_key).unwrap_or(Vec::new(&env));
 
         let mut total_refunded_any = false;
 
@@ -699,19 +701,19 @@ impl SponsorshipEscrowContract {
             let token = tokens.get(i).unwrap();
             let sponsor_key =
                 DataKey::SponsorDeposit(tournament_id, sponsor.clone(), token.clone());
-            let deposit_amount: i128 = env.storage().instance().get(&sponsor_key).unwrap_or(0);
+            let deposit_amount: i128 = ttl::get_persistent(&env, &sponsor_key).unwrap_or(0);
 
             if deposit_amount > 0 {
                 total_refunded_any = true;
 
                 // Reset sponsor's recorded deposit to prevent double refunds
-                env.storage().instance().set(&sponsor_key, &0i128);
+                ttl::set_persistent(&env, &sponsor_key, &0i128);
 
                 // Decrement remaining balance
                 let rem_key = DataKey::RemainingBalance(tournament_id, token.clone());
-                let rem_balance: i128 = env.storage().instance().get(&rem_key).unwrap_or(0);
+                let rem_balance: i128 = ttl::get_persistent(&env, &rem_key).unwrap_or(0);
                 let new_rem = rem_balance.saturating_sub(deposit_amount);
-                env.storage().instance().set(&rem_key, &new_rem);
+                ttl::set_persistent(&env, &rem_key, &new_rem);
 
                 // Transfer tokens back to sponsor
                 let token_client = token::Client::new(&env, &token);
@@ -731,8 +733,7 @@ impl SponsorshipEscrowContract {
 
     /// Admin emergency batch refund for all sponsors in a cancelled tournament.
     pub fn admin_refund_all_sponsors(env: Env, tournament_id: u64, admin: Address) {
-        admin.require_auth();
-        Self::check_admin(&env, &admin);
+        admin::require_admin(&env, &admin, EscrowError::Unauthorized);
 
         let tournament = Self::get_tournament_internal(&env, tournament_id);
         if tournament.status != TournamentStatus::Cancelled {
@@ -740,18 +741,11 @@ impl SponsorshipEscrowContract {
         }
 
         let sponsors_key = DataKey::TournamentSponsors(tournament_id);
-        let sponsors: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&sponsors_key)
-            .unwrap_or(Vec::new(&env));
+        let sponsors: Vec<Address> =
+            ttl::get_persistent(&env, &sponsors_key).unwrap_or(Vec::new(&env));
 
         let tokens_key = DataKey::TournamentTokens(tournament_id);
-        let tokens: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&tokens_key)
-            .unwrap_or(Vec::new(&env));
+        let tokens: Vec<Address> = ttl::get_persistent(&env, &tokens_key).unwrap_or(Vec::new(&env));
 
         for s_idx in 0..sponsors.len() {
             let sponsor = sponsors.get(s_idx).unwrap();
@@ -760,15 +754,15 @@ impl SponsorshipEscrowContract {
                 let token = tokens.get(t_idx).unwrap();
                 let sponsor_key =
                     DataKey::SponsorDeposit(tournament_id, sponsor.clone(), token.clone());
-                let deposit_amount: i128 = env.storage().instance().get(&sponsor_key).unwrap_or(0);
+                let deposit_amount: i128 = ttl::get_persistent(&env, &sponsor_key).unwrap_or(0);
 
                 if deposit_amount > 0 {
-                    env.storage().instance().set(&sponsor_key, &0i128);
+                    ttl::set_persistent(&env, &sponsor_key, &0i128);
 
                     let rem_key = DataKey::RemainingBalance(tournament_id, token.clone());
-                    let rem_balance: i128 = env.storage().instance().get(&rem_key).unwrap_or(0);
+                    let rem_balance: i128 = ttl::get_persistent(&env, &rem_key).unwrap_or(0);
                     let new_rem = rem_balance.saturating_sub(deposit_amount);
-                    env.storage().instance().set(&rem_key, &new_rem);
+                    ttl::set_persistent(&env, &rem_key, &new_rem);
 
                     let token_client = token::Client::new(&env, &token);
                     token_client.transfer(
@@ -792,9 +786,7 @@ impl SponsorshipEscrowContract {
 
     /// Get tournament details.
     pub fn get_tournament(env: Env, tournament_id: u64) -> Option<Tournament> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Tournament(tournament_id))
+        ttl::get_persistent(&env, &DataKey::Tournament(tournament_id))
     }
 
     /// Get milestone configuration for a stage index.
@@ -803,9 +795,7 @@ impl SponsorshipEscrowContract {
         tournament_id: u64,
         stage_index: u32,
     ) -> Option<MilestoneInput> {
-        env.storage()
-            .instance()
-            .get(&DataKey::MilestoneInput(tournament_id, stage_index))
+        ttl::get_persistent(&env, &DataKey::MilestoneInput(tournament_id, stage_index))
     }
 
     /// Get milestone runtime state for a stage index.
@@ -814,9 +804,7 @@ impl SponsorshipEscrowContract {
         tournament_id: u64,
         stage_index: u32,
     ) -> Option<MilestoneState> {
-        env.storage()
-            .instance()
-            .get(&DataKey::MilestoneState(tournament_id, stage_index))
+        ttl::get_persistent(&env, &DataKey::MilestoneState(tournament_id, stage_index))
     }
 
     /// Get all milestone states for a tournament.
@@ -835,26 +823,17 @@ impl SponsorshipEscrowContract {
 
     /// Get total deposited amount for a tournament in a specific token.
     pub fn get_total_deposited(env: Env, tournament_id: u64, token: Address) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::TotalDeposited(tournament_id, token))
-            .unwrap_or(0)
+        ttl::get_persistent(&env, &DataKey::TotalDeposited(tournament_id, token)).unwrap_or(0)
     }
 
     /// Get remaining undistributed balance for a tournament in a specific token.
     pub fn get_remaining_balance(env: Env, tournament_id: u64, token: Address) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::RemainingBalance(tournament_id, token))
-            .unwrap_or(0)
+        ttl::get_persistent(&env, &DataKey::RemainingBalance(tournament_id, token)).unwrap_or(0)
     }
 
     /// Get total disbursed amount for a tournament in a specific token.
     pub fn get_total_disbursed(env: Env, tournament_id: u64, token: Address) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::TotalDisbursed(tournament_id, token))
-            .unwrap_or(0)
+        ttl::get_persistent(&env, &DataKey::TotalDisbursed(tournament_id, token)).unwrap_or(0)
     }
 
     /// Get a sponsor's recorded deposit for a tournament in a specific token.
@@ -864,76 +843,88 @@ impl SponsorshipEscrowContract {
         sponsor: Address,
         token: Address,
     ) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::SponsorDeposit(tournament_id, sponsor, token))
-            .unwrap_or(0)
+        ttl::get_persistent(
+            &env,
+            &DataKey::SponsorDeposit(tournament_id, sponsor, token),
+        )
+        .unwrap_or(0)
     }
 
     /// Get all distinct token addresses deposited into a tournament.
     pub fn get_tournament_tokens(env: Env, tournament_id: u64) -> Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::TournamentTokens(tournament_id))
+        ttl::get_persistent(&env, &DataKey::TournamentTokens(tournament_id))
             .unwrap_or(Vec::new(&env))
     }
 
     /// Get all distinct sponsors who deposited into a tournament.
     pub fn get_tournament_sponsors(env: Env, tournament_id: u64) -> Vec<Address> {
-        env.storage()
-            .instance()
-            .get(&DataKey::TournamentSponsors(tournament_id))
+        ttl::get_persistent(&env, &DataKey::TournamentSponsors(tournament_id))
             .unwrap_or(Vec::new(&env))
     }
 
     /// Get the contract admin address.
     pub fn get_admin(env: Env) -> Address {
-        env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("Contract not initialized")
+        admin::get(&env).expect("Contract not initialized")
     }
 
     /// Get current paused status.
     pub fn is_contract_paused(env: Env) -> bool {
-        Self::is_paused(&env)
+        pause::is_paused(&env)
     }
 
     // =========================================================================
     // INTERNAL HELPERS
     // =========================================================================
 
-    fn is_paused(env: &Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
-    }
-
-    fn check_not_paused(env: &Env) {
-        if Self::is_paused(env) {
-            panic_with_error!(env, EscrowError::ContractPaused);
-        }
-    }
-
-    fn check_admin(env: &Env, caller: &Address) {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("Contract not initialized");
-        if admin != *caller {
-            panic_with_error!(env, EscrowError::Unauthorized);
-        }
-    }
-
     fn get_tournament_internal(env: &Env, tournament_id: u64) -> Tournament {
-        env.storage()
-            .instance()
-            .get(&DataKey::Tournament(tournament_id))
+        ttl::get_persistent(env, &DataKey::Tournament(tournament_id))
             .unwrap_or_else(|| panic_with_error!(env, EscrowError::TournamentNotFound))
     }
 }
 
 #[cfg(test)]
 mod test;
+
+// SC-105: timelocked upgrade path. The admin proposes new code with
+// `propose_upgrade`; it can only be installed with `apply_upgrade` after
+// `upgrade_timelock::UPGRADE_DELAY_SECS` (48 hours). Storage, timelock and
+// events live in the shared `upgrade_timelock` crate.
+#[contractimpl]
+impl SponsorshipEscrowContract {
+    /// Admin only. Records `wasm_hash` as the pending upgrade (restarting the
+    /// timelock if one was already pending) and returns the timestamp from
+    /// which it can be applied. Emits `("upg_prop", wasm_hash) -> (eta, expires_at)`.
+    pub fn propose_upgrade(env: Env, wasm_hash: soroban_sdk::BytesN<32>) -> u64 {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::propose(&env, wasm_hash)
+    }
+
+    /// Admin only. Installs the pending code once the timelock has expired.
+    /// Emits `("upgraded", wasm_hash)`.
+    pub fn apply_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::apply(&env);
+    }
+
+    /// Admin only. Withdraws the pending upgrade. Emits `("upg_cncl", wasm_hash)`.
+    pub fn cancel_upgrade(env: Env) {
+        sc105_admin(&env).require_auth();
+        upgrade_timelock::cancel(&env);
+    }
+
+    /// The pending upgrade and the time it becomes applicable, if any.
+    pub fn pending_upgrade(env: Env) -> Option<upgrade_timelock::PendingUpgrade> {
+        upgrade_timelock::pending(&env)
+    }
+
+    pub fn clear_expired_upgrade(env: Env) {
+        upgrade_timelock::clear_expired(&env);
+    }
+}
+
+fn sc105_admin(env: &Env) -> Address {
+    admin::get(env).expect("admin not set")
+}
+
+#[cfg(test)]
+mod upgrade_test;

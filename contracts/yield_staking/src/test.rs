@@ -753,3 +753,77 @@ fn env_register_token(env: &Env) -> Address {
     let issuer = Address::generate(env);
     env.register_stellar_asset_contract_v2(issuer).address()
 }
+
+#[test]
+fn test_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register_contract(None, crate::YieldStakingContract);
+    let client = crate::YieldStakingContractClient::new(&env, &id);
+    let admin = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    let treasury = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    client.initialize(&admin, &treasury);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    *state
+}
+
+#[test]
+fn property_accounting_invariants_hold() {
+    // SC-188: random stake / unstake / harvest sequences on the single-pool
+    // fixture. Principal is conserved and the pool always covers the
+    // organizer's open stake.
+    for seed in 1u64..=10 {
+        let mut s = seed;
+        let ctx = setup();
+        ctx.ys.whitelist_pool(&ctx.admin, &ctx.pool_id);
+        let start_org = ctx.token.balance(&ctx.organizer);
+
+        let mut position: Option<u64> = None;
+        let mut staked: i128 = 0;
+
+        for step in 0..60 {
+            let action = lcg(&mut s) % 3;
+            let amt = ((lcg(&mut s) % 5_000) + 1) as i128;
+            match action {
+                0 => {
+                    if let Ok(Ok(id)) = ctx.ys.try_stake(&ctx.organizer, &ctx.pool_id, &amt) {
+                        position = Some(id);
+                        staked += amt;
+                    }
+                }
+                1 => {
+                    if let Some(id) = position {
+                        let w = core::cmp::min(staked, amt);
+                        if w > 0 && ctx.ys.try_unstake(&ctx.organizer, &id, &w).is_ok() {
+                            staked -= w;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(id) = position {
+                        let _ = ctx.ys.try_harvest_yield(&ctx.admin, &id);
+                    }
+                }
+            }
+
+            let in_pool = ctx.pool.balance_of(&ctx.ys_id);
+            assert!(
+                in_pool >= staked,
+                "seed {seed} step {step}: pool under-covers stake"
+            );
+            let org = ctx.token.balance(&ctx.organizer);
+            assert_eq!(
+                org + staked,
+                start_org,
+                "seed {seed} step {step}: principal not conserved"
+            );
+        }
+    }
+}

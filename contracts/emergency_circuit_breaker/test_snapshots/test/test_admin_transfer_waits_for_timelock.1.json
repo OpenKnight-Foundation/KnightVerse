@@ -312,7 +312,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "adminprop"
+                "symbol": "adm_prop"
               }
             ],
             "data": {
@@ -612,7 +612,7 @@
           "v0": {
             "topics": [
               {
-                "symbol": "adminxfer"
+                "symbol": "adm_xfer"
               }
             ],
             "data": {

@@ -245,25 +245,40 @@ jobs:
       - name: Smoke-test WebSocket server is reachable from outside the container
         # A raw TCP connect is not enough (docker-proxy accepts even if the app
         # crashed), so do a real WebSocket round-trip from a separate container.
+        env:
+          AGENT_ENGINE_TOKEN: ci-smoke-test-token-not-a-secret
         run: |
-          docker run -d --name agent-engines-ci -p 8765:8765 agent-engines:ci
-          for i in $(seq 1 30); do
-            if docker run --rm --network host agent-engines:ci python -c "
-          import asyncio, json, websockets
+          docker run -d --name agent-engines-ci -p 8765:8765 \
+            -e AGENT_ENGINE_TOKEN="$AGENT_ENGINE_TOKEN" agent-engines:ci
+          # Wait for the readiness probe (plain HTTP on the WebSocket port).
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8765/readyz; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then echo "agent engines never became ready"; exit 1; fi
+          curl -fsS http://127.0.0.1:8765/healthz
+          docker run --rm --network host -e AGENT_ENGINE_TOKEN="$AGENT_ENGINE_TOKEN" agent-engines:ci python -c "
+          import asyncio, json, os, websockets
+          from websockets.asyncio.client import connect
           async def main():
-              async with websockets.connect('ws://127.0.0.1:8765/', open_timeout=2) as ws:
+              headers = {'Authorization': 'Bearer ' + os.environ['AGENT_ENGINE_TOKEN']}
+              async with connect('ws://127.0.0.1:8765/', open_timeout=2, additional_headers=headers) as ws:
                   await ws.send(json.dumps({'type': 'ping'}))
                   reply = json.loads(await asyncio.wait_for(ws.recv(), 5))
                   assert 'error' in reply, reply
-                  print('WebSocket round-trip OK:', reply)
+                  print('Authenticated WebSocket round-trip OK:', reply)
+              async with connect('ws://127.0.0.1:8765/', open_timeout=2) as ws:
+                  try:
+                      await asyncio.wait_for(ws.recv(), 5)
+                  except websockets.exceptions.ConnectionClosed as exc:
+                      assert exc.rcvd.code == 1008, exc
+                      print('Unauthenticated connection rejected with 1008')
+                  else:
+                      raise AssertionError('unauthenticated connection was not closed')
           asyncio.run(main())
-          " 2>/dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "WebSocket server did not respond"
-          exit 1
+          "
+          test "$(docker inspect -f '{{.State.Health.Status}}' agent-engines-ci)" != unhealthy
 
       - name: Container logs
         if: always()

@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "ThinkingPayload": {
+      "properties": {
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "message"
+      ],
+      "title": "ThinkingPayload",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "type": {
+      "const": "nl_thinking",
+      "default": "nl_thinking",
+      "title": "Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/ThinkingPayload"
+    }
+  },
+  "required": [
+    "version",
+    "type",
+    "payload"
+  ],
+  "title": "NLThinkingMessage",
+  "type": "object"
+}

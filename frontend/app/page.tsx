@@ -37,6 +37,7 @@ import { useMatchmakingContext } from "@/context/matchmakingContext";
 import { ChessVariantSelector } from "@/components/ChessVariantSelector";
 import { getChessVariantById } from "@/lib/chessVariants";
 import { HeroBranding } from "@/components/HeroBranding";
+import { useSound } from "@/context/SoundContext";
 import { WalletConnectModal } from "@/components/WalletConnectModal";
 import { endpoints } from "@/lib/api";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -44,13 +45,24 @@ import { CapturedPieces } from "@/components/chess/CapturedPieces";
 import { EvaluationBar } from "@/components/chess/EvaluationBar";
 import { MoveHistory } from "@/components/chess/MoveHistory";
 import GameResultOverlay, { type GameResult } from "@/components/GameResultOverlay";
+import type { SeriesLength } from "@/lib/series";
 
 export default function Home() {
   const [game] = useState(new Chess());
   const [position, setPosition] = useState("start");
   const [viewIndex, setViewIndex] = useState<number | null>(null);
   const [gameMode, setGameMode] = useState<"online" | "bot" | null>(null);
+  const seriesLengthRef = React.useRef<SeriesLength>(1);
   const router = useRouter();
+
+  // FE-110 (#1351): audible move/capture/check cues from the sound settings.
+  const { playSound } = useSound();
+  const playMoveSound = useCallback(
+    (move: { captured?: string }, isCheck: boolean) => {
+      playSound(isCheck ? "check" : move.captured != null ? "capture" : "move");
+    },
+    [playSound],
+  );
 
   const [onlinePlayerCount, setOnlinePlayerCount] = useState<number | null>(
     null,
@@ -62,7 +74,6 @@ export default function Home() {
   const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
   const [botAnalysis, setBotAnalysis] = useState<AnalysisResult | null>(null);
 
-  // Hero game state (instant-play on landing)
   const [heroGameResult, setHeroGameResult] = useState<GameResult | null>(null);
   const [heroMoveCount, setHeroMoveCount] = useState(0);
 
@@ -127,7 +138,7 @@ export default function Home() {
   // Kick off matchmaking → route to game
   useEffect(() => {
     if (matchmakingStatus === "match_found" && gameId) {
-      router.push(`/play/${gameId}`);
+      router.push(`/play/${gameId}?series=${seriesLengthRef.current}`);
     }
   }, [matchmakingStatus, gameId, router]);
 
@@ -204,7 +215,8 @@ export default function Home() {
             result.bestMove.length > 4
               ? result.bestMove.substring(4, 5)
               : undefined;
-          game.move({ from, to, promotion });
+          const botMove = game.move({ from, to, promotion });
+          if (botMove) playMoveSound(botMove, game.isCheck());
           setPosition(game.fen());
           setViewIndex(null);
           setHeroMoveCount((c) => c + 1);
@@ -228,6 +240,7 @@ export default function Home() {
     game,
     stockfishReady,
     isAnalyzing,
+    playMoveSound,
   ]);
 
   // ─── DETECT GAME OVER for hero / bot mode ───
@@ -287,6 +300,7 @@ export default function Home() {
         });
         if (move === null) return false;
 
+        playMoveSound(move, game.isCheck());
         setBotAnalysis(null);
         setHeroMoveCount((c) => c + 1);
         requestAnimationFrame(() => setPosition(game.fen()));
@@ -302,7 +316,7 @@ export default function Home() {
         return false;
       }
     },
-    [isMyTurn, game, gameMode, sendMove, viewIndex],
+    [isMyTurn, game, gameMode, sendMove, viewIndex, playMoveSound],
   );
 
   // ─── HERO PLAY AGAIN ───
@@ -340,9 +354,10 @@ export default function Home() {
     }
   };
 
-  const handleMatchmakingConfirm = (type: "Rated" | "Casual") => {
+  const handleMatchmakingConfirm = (type: "Rated" | "Casual", length: SeriesLength) => {
     setIsMatchmakingModalOpen(false);
-    joinMatchmaking(type, chessVariant);
+    seriesLengthRef.current = length;
+    joinMatchmaking(type, chessVariant, length);
   };
 
   const handleMatchmakingClose = () => {
@@ -428,7 +443,7 @@ export default function Home() {
               <div className="flex items-center gap-2">
                 <span
                   className={`text-sm font-medium transition-colors duration-300 ${
-                    game.turn() === "b" ? "text-gray-200" : "text-gray-500"
+                    game.turn() === "b" ? "text-gray-200" : "text-gray-400"
                   }`}
                 >
                   Bot (Black)
@@ -468,7 +483,7 @@ export default function Home() {
             </div>
 
             {/* Move counter */}
-            <div className="flex items-center justify-between mt-3 px-1 text-xs text-gray-500">
+            <div className="flex items-center justify-between mt-3 px-1 text-xs text-gray-400">
               <span>
                 {heroMoveCount > 0
                   ? `Move ${Math.ceil(heroMoveCount / 2)}`

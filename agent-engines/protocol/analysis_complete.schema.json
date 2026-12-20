@@ -1,0 +1,133 @@
+{
+  "$defs": {
+    "AnalysisResultPayload": {
+      "properties": {
+        "request_id": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "best_move": {
+          "title": "Best Move",
+          "type": "string"
+        },
+        "evaluation": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluation"
+        },
+        "depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Depth"
+        },
+        "principal_variation": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Principal Variation",
+          "type": "array"
+        },
+        "nodes_searched": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nodes Searched"
+        },
+        "time_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Ms"
+        },
+        "gpu_utilization": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Utilization"
+        },
+        "is_book_move": {
+          "default": false,
+          "title": "Is Book Move",
+          "type": "boolean"
+        },
+        "is_tablebase_move": {
+          "default": false,
+          "title": "Is Tablebase Move",
+          "type": "boolean"
+        },
+        "wdl_result": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wdl Result"
+        }
+      },
+      "required": [
+        "request_id",
+        "best_move"
+      ],
+      "title": "AnalysisResultPayload",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "type": {
+      "const": "analysis_complete",
+      "default": "analysis_complete",
+      "title": "Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/AnalysisResultPayload"
+    }
+  },
+  "required": [
+    "version",
+    "type",
+    "payload"
+  ],
+  "title": "AnalysisCompleteMessage",
+  "type": "object"
+}

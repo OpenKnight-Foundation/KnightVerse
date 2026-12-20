@@ -38,6 +38,8 @@ fn setup() -> TestContext {
     let referee_b = Address::generate(&env);
 
     client.initialize(&admin, &1_000u32);
+    // settle_wager only accepts the configured settlement contract (#1554).
+    client.set_settlement_caller(&Address::generate(&env));
 
     let token_admin_addr = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract_v2(token_admin_addr.clone());
@@ -211,5 +213,19 @@ fn test_get_referrer_returns_binding() {
     assert_eq!(
         ctx.client.get_referrer(&ctx.referee_a),
         Some(ctx.referrer.clone())
+    );
+}
+
+#[test]
+fn test_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, crate::ReferralSplitter);
+    let client = crate::ReferralSplitterClient::new(&env, &contract_id);
+    let admin = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    client.initialize(&admin, &1_000u32);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
     );
 }

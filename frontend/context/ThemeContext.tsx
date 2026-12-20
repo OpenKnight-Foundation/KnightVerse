@@ -8,7 +8,11 @@ import React, {
   useCallback,
   useMemo,
 } from "react";
-import { syncThemeWithBackend } from "@/services/themeService";
+import {
+  fetchThemePreferencesFromBackend,
+  syncThemeWithBackend,
+} from "@/services/themeService";
+import { useAuth } from "@/context/authContext";
 
 export type PresetTheme =
   | "emerald"
@@ -234,6 +238,12 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
   const [mounted, setMounted] = useState(false);
   const [isSynced, setIsSynced] = useState(false);
 
+  const { accessToken, refreshToken, logout } = useAuth();
+  const authDeps = useMemo(
+    () => ({ getToken: () => accessToken, refresh: refreshToken, logout }),
+    [accessToken, refreshToken, logout],
+  );
+
   // Apply CSS custom properties dynamically to prevent layout reflows
   const applyCssVariables = useCallback((themeColors: ThemeColors) => {
     if (typeof document !== "undefined") {
@@ -273,6 +283,7 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
 
   // Load from localStorage on mount
   useEffect(() => {
+    let active = true;
     try {
       const savedTheme = localStorage.getItem("knightverse_board_theme") as BoardTheme | null;
       const savedPalette = localStorage.getItem("knightverse_custom_board_palette");
@@ -317,6 +328,47 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       // localStorage not accessible
     }
     setMounted(true);
+
+    void fetchThemePreferencesFromBackend(authDeps).then((preferences) => {
+      if (!active || !preferences) return;
+      const palette = preferences.customPalette;
+      if (
+        palette &&
+        typeof palette.light === "string" &&
+        typeof palette.dark === "string" &&
+        typeof palette.selected === "string" &&
+        typeof palette.lastMove === "string"
+      ) {
+        setCustomPaletteState(palette);
+        try {
+          localStorage.setItem(
+            "knightverse_custom_board_palette",
+            JSON.stringify(palette),
+          );
+        } catch {
+          // localStorage unavailable
+        }
+      }
+      if (preferences.boardTheme) {
+        const theme = preferences.boardTheme;
+        const normalized =
+          theme in LEGACY_THEME_MAP
+            ? LEGACY_THEME_MAP[theme as LegacyTheme]
+            : theme;
+        if (normalized === "custom" || normalized in PRESET_THEMES) {
+          setBoardThemeState(normalized);
+          try {
+            localStorage.setItem("knightverse_board_theme", normalized);
+          } catch {
+            // localStorage unavailable
+          }
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+    };
   }, [applyCssVariables]);
 
   // Update CSS variables when active colors change
@@ -348,11 +400,11 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
       syncThemeWithBackend({
         boardTheme: resolvedTheme,
         customPalette: resolvedTheme === "custom" ? customPalette : undefined,
-      }).then((synced) => {
+      }, authDeps).then((synced) => {
         setIsSynced(synced);
       });
     },
-    [customPalette]
+    [customPalette, authDeps]
   );
 
   const setCustomPalette = useCallback(
@@ -381,14 +433,14 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
         syncThemeWithBackend({
           boardTheme: "custom",
           customPalette: updated,
-        }).then((synced) => {
+        }, authDeps).then((synced) => {
           setIsSynced(synced);
         });
 
         return updated;
       });
     },
-    []
+    [authDeps]
   );
 
   const resetTheme = useCallback(() => {
@@ -404,10 +456,10 @@ export const BoardThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     syncThemeWithBackend({
       boardTheme: "emerald",
-    }).then((synced) => {
+    }, authDeps).then((synced) => {
       setIsSynced(synced);
     });
-  }, []);
+  }, [authDeps]);
 
   const value: ThemeContextProps = {
     boardTheme: mounted ? boardTheme : "emerald",

@@ -1,0 +1,4 @@
+# Install with `crontab -e` on the deployment host.
+# Environment values belong in a 0600 file sourced by cron, not in this file.
+SHELL=/bin/bash
+15 2 * * * . /etc/knightverse/backup.env && /usr/local/bin/backup_postgres.sh >> /var/log/knightverse-backup.log 2>&1

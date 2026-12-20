@@ -6,10 +6,11 @@
 //! unreachable over HTTP. The domain logic now lives in `chess::chess960`;
 //! the routes are registered by `server::main` under `/v1/chess960`.
 
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{web, HttpRequest, HttpResponse, Result};
 use chess::chess960::{Chess960Generator, Chess960Library, Chess960Position};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -62,6 +63,33 @@ pub struct StatsResponse {
     pub version: String,
 }
 
+fn cached_json<T: Serialize>(req: &HttpRequest, value: &T, max_age: u32) -> HttpResponse {
+    let body = match serde_json::to_vec(value) {
+        Ok(b) => b,
+        Err(_) => return HttpResponse::InternalServerError().finish(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&body);
+    let etag = format!("W/\"{}\"", &hex::encode(hasher.finalize())[..16]);
+    if req
+        .headers()
+        .get("If-None-Match")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == etag)
+        .unwrap_or(false)
+    {
+        return HttpResponse::NotModified()
+            .insert_header(("Cache-Control", format!("public, max-age={max_age}")))
+            .insert_header(("ETag", etag))
+            .finish();
+    }
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", format!("public, max-age={max_age}")))
+        .insert_header(("ETag", etag))
+        .content_type("application/json")
+        .body(body)
+}
+
 #[utoipa::path(
     get,
     path = "/v1/chess960/position",
@@ -76,7 +104,7 @@ pub struct StatsResponse {
     ),
     tag = "Chess960"
 )]
-pub async fn get_position(query: web::Query<PositionQuery>) -> Result<HttpResponse> {
+pub async fn get_position(req: HttpRequest, query: web::Query<PositionQuery>) -> Result<HttpResponse> {
     let position = if query.random.unwrap_or(false) {
         let random_id = rand::thread_rng().gen_range(1..=960);
         library().positions.get(&random_id).cloned()
@@ -91,11 +119,14 @@ pub async fn get_position(query: web::Query<PositionQuery>) -> Result<HttpRespon
     };
 
     match position {
-        Some(pos) => Ok(HttpResponse::Ok().json(ApiResponse {
-            success: true,
-            data: Some(pos),
-            message: "Position retrieved successfully".to_string(),
-        })),
+        Some(pos) => {
+            let body = ApiResponse {
+                success: true,
+                data: Some(pos),
+                message: "Position retrieved successfully".to_string(),
+            };
+            Ok(cached_json(&req, &body, 300))
+        }
         None => Ok(HttpResponse::NotFound().json(ApiResponse::<Chess960Position> {
             success: false,
             data: None,
@@ -114,15 +145,18 @@ pub async fn get_position(query: web::Query<PositionQuery>) -> Result<HttpRespon
     ),
     tag = "Chess960"
 )]
-pub async fn get_fen(path: web::Path<u16>) -> Result<HttpResponse> {
+pub async fn get_fen(req: HttpRequest, path: web::Path<u16>) -> Result<HttpResponse> {
     let number = path.into_inner();
 
     match library().positions.get(&number) {
-        Some(position) => Ok(HttpResponse::Ok().json(ApiResponse {
-            success: true,
-            data: Some(position.fen.clone()),
-            message: format!("FEN for position {} retrieved", number),
-        })),
+        Some(position) => {
+            let body = ApiResponse {
+                success: true,
+                data: Some(position.fen.clone()),
+                message: format!("FEN for position {} retrieved", number),
+            };
+            Ok(cached_json(&req, &body, 300))
+        }
         None => Ok(HttpResponse::NotFound().json(ApiResponse::<String> {
             success: false,
             data: None,
@@ -158,18 +192,19 @@ pub async fn verify_fen(req: web::Json<FenVerifyRequest>) -> Result<HttpResponse
     responses((status = 200, description = "Library statistics")),
     tag = "Chess960"
 )]
-pub async fn get_stats() -> Result<HttpResponse> {
+pub async fn get_stats(req: HttpRequest) -> Result<HttpResponse> {
     let stats = StatsResponse {
         total_positions: library().total_positions,
         king_distribution: king_distribution().clone(),
         version: library().metadata.version.clone(),
     };
 
-    Ok(HttpResponse::Ok().json(ApiResponse {
+    let body = ApiResponse {
         success: true,
         data: Some(stats),
         message: "Statistics retrieved successfully".to_string(),
-    }))
+    };
+    Ok(cached_json(&req, &body, 300))
 }
 
 #[utoipa::path(
@@ -178,11 +213,30 @@ pub async fn get_stats() -> Result<HttpResponse> {
     responses((status = 200, description = "The full position library as JSON")),
     tag = "Chess960"
 )]
-pub async fn export_json() -> Result<HttpResponse> {
-    match serde_json::to_string_pretty(library()) {
-        Ok(json) => Ok(HttpResponse::Ok()
-            .content_type("application/json")
-            .body(json)),
+pub async fn export_json(req: HttpRequest) -> Result<HttpResponse> {
+    match serde_json::to_vec(library()) {
+        Ok(body) => {
+            let mut hasher = Sha256::new();
+            hasher.update(&body);
+            let etag = format!("W/\"{}\"", &hex::encode(hasher.finalize())[..16]);
+            if req
+                .headers()
+                .get("If-None-Match")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == etag)
+                .unwrap_or(false)
+            {
+                return Ok(HttpResponse::NotModified()
+                    .insert_header(("Cache-Control", "public, max-age=300"))
+                    .insert_header(("ETag", etag))
+                    .finish());
+            }
+            Ok(HttpResponse::Ok()
+                .insert_header(("Cache-Control", "public, max-age=300"))
+                .insert_header(("ETag", etag))
+                .content_type("application/json")
+                .body(body))
+        }
         Err(e) => Ok(HttpResponse::InternalServerError().json(ApiResponse::<String> {
             success: false,
             data: None,

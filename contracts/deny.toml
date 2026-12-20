@@ -1,0 +1,47 @@
+[advisories]
+version = 2
+ignore = [
+  # paste = "1.0.15" is a transitive dependency of Soroban SDK macros (soroban-wasmi).
+  # No maintained upgrade path is available in the pinned soroban-sdk 21.x line.
+  # Review when upgrading soroban-sdk.
+  "RUSTSEC-2024-0436",
+  # crypto-bigint 0.5 and curve25519-dalek 4 are pinned by soroban-env-host
+  # (soroban-sdk 21.x); the patched releases are semver-incompatible majors.
+  # They are only used by the native test host, not inside the WASM contracts.
+  # Review when upgrading soroban-sdk.
+  "RUSTSEC-2026-0387",
+  "RUSTSEC-2026-0620",
+  # chrono "unmaintained" notice, transitive via soroban test tooling.
+  "RUSTSEC-2026-0543",
+]
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-DFS-2016",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+  "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+# Workspace contract crates are not published to crates.io (publish = false),
+# so they don't need a license expression.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -63,6 +63,7 @@ pub enum EscrowError {
     TimelockNotElapsed = 23,
     /// Caller is not the pending admin candidate
     InvalidAdminCandidate = 24,
+    AdminTransferExpired = 25,
 }
 
 /// Lifecycle statuses of a tournament escrow.
@@ -199,6 +200,7 @@ impl SponsorshipEscrowContract {
             EscrowError::NoPendingAdminTransfer,
             EscrowError::InvalidAdminCandidate,
             EscrowError::TimelockNotElapsed,
+            EscrowError::AdminTransferExpired,
         );
     }
 

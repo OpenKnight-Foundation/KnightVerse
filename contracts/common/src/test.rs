@@ -130,8 +130,7 @@ fn two_step_admin_transfer_lifecycle() {
         );
         assert_eq!(
             proposal.expires_at,
-            two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
-                + two_step::ACCEPTANCE_WINDOW_SECS
+            two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS + two_step::ACCEPTANCE_WINDOW_SECS
         );
         assert_eq!(admin::get(&env), Some(admin.clone()));
         assert_eq!(
@@ -180,9 +179,8 @@ fn two_step_accept_within_window_succeeds() {
     });
 
     // Set the clock to one second before the window closes.
-    let just_before_expiry = two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
-        + two_step::ACCEPTANCE_WINDOW_SECS
-        - 1;
+    let just_before_expiry =
+        two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS + two_step::ACCEPTANCE_WINDOW_SECS - 1;
     env.ledger().set_timestamp(just_before_expiry);
 
     env.as_contract(&id, || {
@@ -214,8 +212,7 @@ fn two_step_accept_after_window_fails_and_clears_proposal() {
     });
 
     // Set the clock to exactly when the window expires.
-    let expired = two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
-        + two_step::ACCEPTANCE_WINDOW_SECS;
+    let expired = two_step::DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS + two_step::ACCEPTANCE_WINDOW_SECS;
     env.ledger().set_timestamp(expired);
 
     env.as_contract(&id, || {

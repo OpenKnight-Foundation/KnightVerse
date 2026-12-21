@@ -13,6 +13,7 @@ members = [
     "arbiter_escrow",
     "yield_staking",
     "upgrade_timelock",
+    "season_pool",
 ]
 
 [profile.release]

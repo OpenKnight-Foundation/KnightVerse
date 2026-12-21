@@ -176,6 +176,9 @@ const PLAYER_ACTIVE_ESCROWS: Symbol = symbol_short!("PL_ACTV"); // Map<Address, 
 /// to prevent storage bloat attacks.
 const MAX_ACTIVE_ESCROWS: u32 = 100;
 
+/// Maximum size of a dispute reason payload in bytes (SC-174).
+pub const MAX_DISPUTE_REASON_LEN: u32 = 256;
+
 // Pausable extension (SC-11)
 const PAUSED: Symbol = symbol_short!("PAUSED"); // bool - whether contract is paused
 
@@ -1265,6 +1268,9 @@ impl GameContract {
     /// `Created` state (before `player2` joins). The staked wager is returned
     /// to `player1` and the game is marked `Completed` to prevent future joins.
     ///
+    /// This function is allowed while the contract is paused, because it only
+    /// returns the caller's own stake and cannot move funds to another party.
+    ///
     /// # Parameters
     /// - `game_id`  — ID of a game in `Created` state.
     /// - `player`   — Must equal `game.player1`; must authorise the call.
@@ -1277,7 +1283,6 @@ impl GameContract {
     /// - [`ContractError::GameAlreadyCompleted`] — Game has already progressed past `Created`.
     /// - [`ContractError::NotPlayer`]            — `player` is not `player1`.
     pub fn cancel_game(env: Env, game_id: u64, player: Address) -> Result<(), ContractError> {
-        Self::check_not_paused(&env);
         let mut games: Map<u64, Game> = env
             .storage()
             .instance()
@@ -2384,6 +2389,8 @@ impl GameContract {
     /// - [`ContractError::NotPlayer`]               — `filer` or `against` is not a participant.
     /// - [`ContractError::InvalidMove`]             — `filer` and `against` are the same address.
     /// - [`ContractError::InsufficientDisputeFee`]  — `filer`'s balance < configured dispute fee.
+    /// - [`ContractError::DisputeAlreadyOpen`]      — Game already has a pending dispute.
+    /// - [`ContractError::DisputeReasonTooLong`]    — `reason` exceeds `MAX_DISPUTE_REASON_LEN`.
     ///
     /// # Events
     /// Emits `("dispute", "filed") → (dispute_id, filer)`.
@@ -2416,8 +2423,24 @@ impl GameContract {
         if against != game.player1 && Some(against.clone()) != game.player2 {
             return Err(ContractError::NotPlayer);
         }
+        if reason.len() > MAX_DISPUTE_REASON_LEN {
+            return Err(ContractError::DisputeReasonTooLong);
+        }
 
         filer.require_auth();
+
+        let mut disputes: Map<u64, Dispute> = env
+            .storage()
+            .instance()
+            .get(&DISPUTES)
+            .unwrap_or(Map::new(&env));
+
+        // Only one open (Pending) dispute is allowed per game (SC-174).
+        for (_, existing) in disputes.iter() {
+            if existing.game_id == game_id && existing.status == DisputeStatus::Pending {
+                return Err(ContractError::DisputeAlreadyOpen);
+            }
+        }
 
         Self::non_reentrant_enter(&env)?;
 
@@ -2451,11 +2474,6 @@ impl GameContract {
             resolution: None,
         };
 
-        let mut disputes: Map<u64, Dispute> = env
-            .storage()
-            .instance()
-            .get(&DISPUTES)
-            .unwrap_or(Map::new(&env));
         disputes.set(dispute_counter, dispute);
         env.storage().instance().set(&DISPUTES, &disputes);
 
@@ -5953,5 +5971,113 @@ mod tests {
         client.join_game(&game_id, &player2);
         let game = client.get_game(&game_id);
         assert_eq!(game.state, GameState::InProgress);
+    }
+
+    // ── SC-177: Cancel unjoined game while paused ────────────────────────────
+
+    #[test]
+    fn test_cancel_game_allowed_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let token_client = TokenClient::new(&env, &token_address);
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+
+        let wager: i128 = 100;
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
+        assert_eq!(token_client.balance(&player1), 900);
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+
+        // Cancelling an unjoined game returns the creator's own stake.
+        client.cancel_game(&game_id, &player1);
+        assert_eq!(token_client.balance(&player1), 1_000);
+        assert_eq!(client.get_game(&game_id).state, GameState::Completed);
+
+        // Other state-mutating functions stay blocked while paused.
+        let result = client.try_create_game(&player1, &wager, &Bytes::new(&env));
+        assert_eq!(result, Err(Ok(ContractError::ContractPaused)));
+    }
+
+    // ── SC-174: One open dispute per game and bounded reason ──────────────────
+
+    #[test]
+    fn test_file_dispute_one_open_per_game_and_reason_limit() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let arbitrator = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+        stellar_asset_client.mint(&player2, &1_000i128);
+
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        client.configure_dispute_system(&admin, &arbitrator, &0i128);
+        client.set_max_stake(&admin, &1_000i128);
+
+        let wager: i128 = 100;
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
+        client.join_game(&game_id, &player2);
+
+        let reason = Bytes::from_slice(&env, b"First dispute");
+        let first_id = client.file_dispute(&game_id, &player1, &player2, &reason);
+
+        // A second open dispute on the same game fails.
+        let result = client.try_file_dispute(&game_id, &player2, &player1, &reason);
+        assert_eq!(result, Err(Ok(ContractError::DisputeAlreadyOpen)));
+
+        // After the previous dispute is rejected, a new one is allowed.
+        client.reject_dispute(&first_id, &arbitrator, &Bytes::from_slice(&env, b"Rejected"));
+        let second_id = client.file_dispute(&game_id, &player1, &player2, &reason);
+        client.reject_dispute(&second_id, &arbitrator, &Bytes::from_slice(&env, b"Rejected"));
+
+        // Oversized reason is rejected.
+        let oversized = Bytes::from_slice(&env, &[b'a'; 257]);
+        let result = client.try_file_dispute(&game_id, &player1, &player2, &oversized);
+        assert_eq!(result, Err(Ok(ContractError::DisputeReasonTooLong)));
+
+        // Exactly at the limit is accepted.
+        let max_reason = Bytes::from_slice(&env, &[b'a'; 256]);
+        let third_id = client.file_dispute(&game_id, &player1, &player2, &max_reason);
+        assert_eq!(client.get_dispute(&third_id).game_id, game_id);
     }
 }

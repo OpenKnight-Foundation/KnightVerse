@@ -76,8 +76,6 @@ pub enum ContractError {
     AlreadyInitialized = 40,
     /// Contract has not been initialized yet
     NotInitialized = 41,
-    /// Contract admin address has already been set
-    AdminAlreadySet = 42,
     /// Caller is not the contract admin
     NotAdmin = 43,
     /// Contract is already paused
@@ -100,10 +98,16 @@ pub enum ContractError {
     FeeProposalExpired = 51,
     /// Fee proposal is still within its approval lifetime (#178)
     FeeProposalNotExpired = 53,
+    /// Game already has an open dispute (SC-174)
+    DisputeAlreadyOpen = 54,
 }
 
 #[allow(non_upper_case_globals)]
 impl ContractError {
+    // The contract error enum is limited to 50 variants by the Soroban spec
+    // XDR definition, so legacy/redundant names are kept as aliases.
+    pub const AdminAlreadySet: Self = Self::AlreadyInitialized;
     pub const CircuitBreakerVoteNotFound: Self = Self::FeeProposalExpired;
     pub const InvalidAdminKey: Self = Self::FeeProposalNotExpired;
+    pub const DisputeReasonTooLong: Self = Self::InvalidConfig;
 }

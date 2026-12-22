@@ -330,7 +330,7 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
     assert_eq!(page.get(2), Some(62));
     assert_eq!(
         client(&ctx).open_disputes_for(&ctx.arbiter_1, &1, &1).get(0),
-        61
+        Some(61)
     );
 
     client(&ctx).vote(&60, &ctx.arbiter_1, &VoteChoice::PlayerA);
@@ -345,7 +345,7 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
     );
     assert_eq!(
         client(&ctx).open_disputes_for(&ctx.outsider, &0, &50).get(0),
-        61
+        Some(61)
     );
 
     client(&ctx).vote(&60, &ctx.arbiter_2, &VoteChoice::PlayerA);
@@ -365,7 +365,7 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
     );
     assert_eq!(
         client(&ctx).open_disputes_for(&ctx.arbiter_3, &0, &50).get(0),
-        61
+        Some(61)
     );
 }
 

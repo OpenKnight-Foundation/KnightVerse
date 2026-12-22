@@ -218,7 +218,7 @@ export default function AppearanceSettings() {
           {/* Piece Set Selector */}
           <div className="space-y-3 bg-gray-800/40 border border-gray-800 p-5 rounded-xl">
             <div className="flex items-center justify-between">
-              <label className="text-sm font-semibold text-white">Chess Piece Set</label>
+              <label htmlFor="piece-set-selector" className="text-sm font-semibold text-white">Chess Piece Set</label>
               <div className="flex items-center space-x-2">
                 <div className="w-10 h-10 relative">
                   <Image
@@ -234,6 +234,7 @@ export default function AppearanceSettings() {
                     value={preferences.pieceSet}
                     onChange={(e) => setPreference("pieceSet", e.target.value as PieceSet)}
                     className="appearance-none bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 pr-10 text-sm text-white cursor-pointer hover:border-gray-600 focus:outline-none focus:ring-2 focus:ring-teal-500/50 transition-all duration-200"
+                    id="piece-set-selector"
                     data-testid="piece-set-selector"
                   >
                     {PIECE_SETS.map((set) => (

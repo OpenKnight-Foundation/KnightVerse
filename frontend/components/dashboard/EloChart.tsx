@@ -91,7 +91,6 @@ export default function EloChart({
   if (!data.length) {
     return (
       <section
-        role="region"
         aria-label="ELO chart loading"
         className="rounded-xl border border-gray-700/30 bg-gray-800/40 p-6"
       >
@@ -127,7 +126,6 @@ export default function EloChart({
 
   return (
     <section
-      role="region"
       aria-label="ELO progress chart"
       className="rounded-xl border border-gray-700/30 bg-gray-800/40 p-6 shadow-lg shadow-black/10"
     >

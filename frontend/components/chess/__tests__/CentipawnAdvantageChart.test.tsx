@@ -32,7 +32,8 @@ vi.mock("recharts", async () => {
       children: React.ReactNode;
       onClick?: (data: unknown) => void;
     }) => (
-      <div
+      <button
+        type="button"
         data-testid="area-chart"
         onClick={() =>
           onClick?.({
@@ -41,7 +42,7 @@ vi.mock("recharts", async () => {
         }
       >
         {children}
-      </div>
+      </button>
     ),
     Area: () => <div data-testid="area" />,
     XAxis: () => null,

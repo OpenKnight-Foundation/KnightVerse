@@ -926,7 +926,7 @@ impl ArbiterEscrowContract {
         let mut open_ids = Vec::new(&env);
 
         for index in start.min(ids.len())..end {
-            let match_id = ids.get(index);
+            let match_id = ids.get_unchecked(index);
             let escrow: Option<MatchEscrow> = env
                 .storage()
                 .instance()
@@ -1036,7 +1036,7 @@ impl ArbiterEscrowContract {
         let ids = Self::dispute_ids_for_arbiter(env, arbiter);
         let mut remaining = Vec::new(env);
         for index in 0..ids.len() {
-            let id = ids.get(index);
+            let id = ids.get_unchecked(index);
             if id != match_id {
                 remaining.push_back(id);
             }

@@ -1,0 +1,20 @@
+[package]
+name = "season_pool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Season prize pool: sponsor funding, Merkle-root ranking snapshot and proof-based rewards (SC-124)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+default = []
+testutils = ["soroban-sdk/testutils"]
+
+[dependencies]
+soroban-sdk = "21.0.0"
+
+[dev-dependencies]
+soroban-sdk = { version = "21.0.0", features = ["testutils"] }

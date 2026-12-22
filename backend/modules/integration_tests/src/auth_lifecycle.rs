@@ -8,13 +8,12 @@
 //! (the same row the log mailer would have emailed), so no mailer is needed.
 
 use actix_web::{test, web, App};
-use db::DbPool;
-use security::JwtService;
+use redis::AsyncCommands;
+use security::{JwtAuthMiddleware, JwtService};
 use service::helper::password::hash_password;
-use crate::support::{
-    migrated_pool, redis_pool, scalar_i64, test_database_url, TEST_JWT_SECRET,
-};
 use uuid::Uuid;
+
+use crate::support::{migrated_pool, redis_pool, scalar_i64, test_database_url, TEST_JWT_SECRET};
 
 /// Register → verify → login → refresh → authenticated request → logout → refresh rejected.
 ///
@@ -51,7 +50,15 @@ async fn full_authentication_lifecycle() {
                     .service(api::auth::refresh)
                     .service(api::auth::logout),
             )
-            .service(web::scope("/v1").service(api::player::get_me)),
+    )
+    .await;
+
+    // The authenticated endpoint sits behind the real JWT middleware.
+    let me_app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .wrap(JwtAuthMiddleware::new(TEST_JWT_SECRET.to_string(), 3600))
+            .service(web::scope("/v1/players").service(api::players::get_preferences)),
     )
     .await;
 
@@ -72,32 +79,15 @@ async fn full_authentication_lifecycle() {
         "register failed: {register_status} body: {register_body}"
     );
 
-    // 2. Read the verification token from the database (the same value the log
-    //    mailer would email).
-    use sea_orm::ConnectionTrait;
-    use sea_orm::Statement;
-    let row = pool
-        .primary()
-        .query_one(Statement::from_sql_with_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT verification_token FROM player WHERE username = $1",
-            [username.clone().into()],
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("failed to read verification token: {e}"))
-        .unwrap_or_else(|| panic!("registered player not found"));
-    let verification_token: Option<String> = row
-        .try_get("", "verification_token")
-        .unwrap_or_else(|e: sea_orm::DbErr| panic!("failed to decode verification token: {e}"));
-    let verification_token =
-        verification_token.expect("register did not store a verification token");
+    // 2. Read the verification token. `register` stores it in Redis as
+    //    `email_verification:<token>` -> player id (the log mailer prints the link).
+    let player_id = scalar_uuid(&pool, &username).await;
+    let verification_token = find_verification_token(&player_id.to_string()).await;
 
     // 3. Verify the email.
     let verify_req = test::TestRequest::post()
         .uri("/v1/auth/verify-email")
-        .set_json(dto::auth::VerifyEmailRequest {
-            token: verification_token,
-        })
+        .set_json(serde_json::json!({ "token": verification_token }))
         .to_request();
     let verify_res = test::call_service(&app, verify_req).await;
     let verify_status = verify_res.status();
@@ -117,7 +107,11 @@ async fn full_authentication_lifecycle() {
         .to_request();
     let login_res = test::call_service(&app, login_req).await;
     let login_status = login_res.status();
-    let refresh_cookie = login_res.cookie("refresh_token").cloned();
+    let refresh_cookie = login_res
+        .response()
+        .cookies()
+        .find(|c| c.name() == "refresh_token")
+        .map(|c| c.into_owned());
     let login_body: serde_json::Value = test::read_body_json(login_res).await;
     assert!(
         login_status.is_success(),
@@ -129,6 +123,7 @@ async fn full_authentication_lifecycle() {
         .to_string();
     let refresh_cookie = refresh_cookie
         .expect("login response did not set a refresh_token cookie");
+    let _ = access_token;
 
     // 5. Refresh using the cookie.
     let refresh_req = test::TestRequest::post()
@@ -149,10 +144,10 @@ async fn full_authentication_lifecycle() {
 
     // 6. Call an authenticated endpoint with the refreshed token.
     let me_req = test::TestRequest::get()
-        .uri("/v1/player/me")
+        .uri("/v1/players/me/preferences")
         .insert_header((actix_web::http::header::AUTHORIZATION, format!("Bearer {new_access_token}")))
         .to_request();
-    let me_res = test::call_service(&app, me_req).await;
+    let me_res = test::call_service(&me_app, me_req).await;
     let me_status = me_res.status();
     let me_body: serde_json::Value = test::read_body_json(me_res).await;
     assert!(
@@ -200,4 +195,41 @@ async fn full_authentication_lifecycle() {
     // Sanity check: the password hash is a real argon2 hash, not plaintext.
     let hash = hash_password(&password).unwrap();
     assert!(hash.starts_with("$argon2"));
+}
+
+/// Look up the player's id by username.
+async fn scalar_uuid(pool: &db::DbPool, username: &str) -> Uuid {
+    use sea_orm::{ConnectionTrait, Statement};
+    let row = pool
+        .primary()
+        .query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM player WHERE username = $1",
+            [username.to_string().into()],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("failed to look up player id: {e}"))
+        .unwrap_or_else(|| panic!("registered player not found"));
+    row.try_get_by_index::<Uuid>(0)
+        .unwrap_or_else(|e| panic!("failed to decode player id: {e}"))
+}
+
+/// Find the email-verification token that `register` stored for `player_id`.
+async fn find_verification_token(player_id: &str) -> String {
+    let pool = redis_pool();
+    let mut conn = pool
+        .get()
+        .await
+        .unwrap_or_else(|e| panic!("redis unavailable: {e}"));
+    let keys: Vec<String> = conn
+        .keys("email_verification:*")
+        .await
+        .unwrap_or_else(|e| panic!("failed to list verification keys: {e}"));
+    for key in keys {
+        let value: Option<String> = conn.get(&key).await.unwrap_or(None);
+        if value.as_deref() == Some(player_id) {
+            return key.trim_start_matches("email_verification:").to_string();
+        }
+    }
+    panic!("no verification token stored for player {player_id}");
 }

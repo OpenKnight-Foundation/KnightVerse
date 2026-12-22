@@ -1,29 +1,29 @@
 //! Integration test for the full authentication lifecycle (BE-217).
-///
-/// Register → read the verification token ↢ verify → login ↢ refresh with the cookie → call an authenticated
-/// endpoint → logout ↢ confirm the refresh token no longer works.
-///
-/// The flow drives the real handlers through `actix-web`'s `test::init_service` against a
-/// real migrated PostgreSQL instance. The verification token is read from the database
-/// (the same row the log mailer would have emailed), so no mailer is needed.
+//!
+//! Register → read the verification token → verify → login → refresh with the cookie → call an authenticated
+//! endpoint → logout → confirm the refresh token no longer works.
+//!
+//! The flow drives the real handlers through `actix-web`'s `test::init_service` against a
+//! real migrated PostgreSQL instance. The verification token is read from the database
+//! (the same row the log mailer would have emailed), so no mailer is needed.
 
 use actix_web::{test, web, App};
 use db::DbPool;
 use security::JwtService;
 use service::helper::password::hash_password;
-use support::{
+use crate::support::{
     migrated_pool, redis_pool, scalar_i64, test_database_url, TEST_JWT_SECRET,
 };
 use uuid::Uuid;
 
-/// Register → verify → login → refresh → authenticated request → logout ↢ refresh rejected.
+/// Register → verify → login → refresh → authenticated request → logout → refresh rejected.
 ///
 /// Skips cleanly when `TEST_DATABASE_URL` is not set, matching the rest of the
 /// integration suite.
 #[actix_web::test]
 async fn full_authentication_lifecycle() {
     if test_database_url().is_none() {
-        eprintln("SKIPPING full_authentication_lifecycle: TEST_DATABASE_URL is not set");
+        eprintln!("SKIPPING full_authentication_lifecycle: TEST_DATABASE_URL is not set");
         return;
     }
 
@@ -31,8 +31,8 @@ async fn full_authentication_lifecycle() {
 
     // Unique username/email per run so repeated test executions don't clash.
     let suffix = Uuid::new_v4().simple().to_string()[..8].to_string();
-    let username = format("auth_life_{suffix}");
-    let email = format("auth_life_{suffix}@example.test");
+    let username = format!("auth_life_{suffix}");
+    let email = format!("auth_life_{suffix}@example.test");
     let password = "SuperSecretPass123!".to_string();
 
     let app = test::init_service(
@@ -81,14 +81,14 @@ async fn full_authentication_lifecycle() {
         .query_one(Statement::from_sql_with_values(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT verification_token FROM player WHERE username = $1",
-            vector:[SeaValue::From(username.clone())],
+            [username.clone().into()],
         ))
         .await
-        .unpack_or_else(|:e| panic!("failed to read verification token: {e}"))
-        .unpack_or_else(|| panic!("registered player not found"));
+        .unwrap_or_else(|e| panic!("failed to read verification token: {e}"))
+        .unwrap_or_else(|| panic!("registered player not found"));
     let verification_token: Option<String> = row
         .try_get("", "verification_token")
-        .unpack_or_else(|e: sea_orm::DbErr| panic!("failed to decode verification token: {e}"));
+        .unwrap_or_else(|e: sea_orm::DbErr| panic!("failed to decode verification token: {e}"));
     let verification_token =
         verification_token.expect("register did not store a verification token");
 
@@ -135,7 +135,7 @@ async fn full_authentication_lifecycle() {
         .uri("/v1/auth/refresh")
         .cookie(refresh_cookie.clone())
         .to_request();
-    let refresh_res = test::call_service(&app, refresh_req);
+    let refresh_res = test::call_service(&app, refresh_req).await;
     let refresh_status = refresh_res.status();
     let refresh_body: serde_json::Value = test::read_body_json(refresh_res).await;
     assert!(
@@ -150,7 +150,7 @@ async fn full_authentication_lifecycle() {
     // 6. Call an authenticated endpoint with the refreshed token.
     let me_req = test::TestRequest::get()
         .uri("/v1/player/me")
-        .insert_header((actix_web::http::header::HEADER_AUTHORIZATION, format!("Bearer {new_access_token}")))
+        .insert_header((actix_web::http::header::AUTHORIZATION, format!("Bearer {new_access_token}")))
         .to_request();
     let me_res = test::call_service(&app, me_req).await;
     let me_status = me_res.status();
@@ -163,7 +163,7 @@ async fn full_authentication_lifecycle() {
     // 7. Log out.
     let logout_req = test::TestRequest::post()
         .uri("/v1/auth/logout")
-        .insert_header((actix_web::http::header::HEADER_AUTHORIZATION, format!("Bearer {new_access_token}")))
+        .insert_header((actix_web::http::header::AUTHORIZATION, format!("Bearer {new_access_token}")))
         .cookie(refresh_cookie.clone())
         .to_request();
     let logout_res = test::call_service(&app, logout_req).await;
@@ -191,7 +191,7 @@ async fn full_authentication_lifecycle() {
         &pool,
         &format!(
             "SELECT COUNT(*) FROM player WHERE username = '{}' AND email_verified_at IS NOT NULL",
-            username.replace('\'', "\''")
+            username.replace('\'', "''")
         ),
     )
     .await;

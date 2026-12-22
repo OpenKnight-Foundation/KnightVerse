@@ -295,10 +295,8 @@ impl ArbiterEscrowContract {
                 expires_at,
             },
         );
-        env.events().publish(
-            (symbol_short!("adm_prop"),),
-            (new_admin, effective_at),
-        );
+        env.events()
+            .publish((symbol_short!("adm_prop"),), (new_admin, effective_at));
     }
 
     /// Accept a pending admin transfer. Only the named candidate may call this,
@@ -926,10 +924,8 @@ impl ArbiterEscrowContract {
 
         for index in start.min(ids.len())..end {
             let match_id = ids.get_unchecked(index);
-            let escrow: Option<MatchEscrow> = env
-                .storage()
-                .instance()
-                .get(&DataKey::Escrow(match_id));
+            let escrow: Option<MatchEscrow> =
+                env.storage().instance().get(&DataKey::Escrow(match_id));
             if let Some(escrow) = escrow {
                 if escrow.status == EscrowStatus::Disputed
                     && Self::is_arbiter(&escrow, &arbiter)

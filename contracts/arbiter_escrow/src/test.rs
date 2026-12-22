@@ -329,7 +329,9 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
     assert_eq!(page.get(1), Some(61));
     assert_eq!(page.get(2), Some(62));
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.arbiter_1, &1, &1).get(0),
+        client(&ctx)
+            .open_disputes_for(&ctx.arbiter_1, &1, &1)
+            .get(0),
         Some(61)
     );
 
@@ -340,18 +342,24 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
 
     client(&ctx).replace_arbiter(&61, &ctx.admin, &ctx.arbiter_2, &ctx.outsider);
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.arbiter_2, &0, &50).len(),
+        client(&ctx)
+            .open_disputes_for(&ctx.arbiter_2, &0, &50)
+            .len(),
         2
     );
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.outsider, &0, &50).get(0),
+        client(&ctx)
+            .open_disputes_for(&ctx.outsider, &0, &50)
+            .get(0),
         Some(61)
     );
 
     client(&ctx).vote(&60, &ctx.arbiter_2, &VoteChoice::PlayerA);
     client(&ctx).resolve_dispute(&60, &ctx.player_a);
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.arbiter_3, &0, &50).len(),
+        client(&ctx)
+            .open_disputes_for(&ctx.arbiter_3, &0, &50)
+            .len(),
         2
     );
 
@@ -360,11 +368,15 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
         .set_timestamp(START_TS + FALLBACK_TIMEOUT_SECS);
     client(&ctx).execute_fallback(&62, &ctx.outsider);
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50).len(),
+        client(&ctx)
+            .open_disputes_for(&ctx.arbiter_1, &0, &50)
+            .len(),
         1
     );
     assert_eq!(
-        client(&ctx).open_disputes_for(&ctx.arbiter_3, &0, &50).get(0),
+        client(&ctx)
+            .open_disputes_for(&ctx.arbiter_3, &0, &50)
+            .get(0),
         Some(61)
     );
 }
@@ -1166,9 +1178,7 @@ fn test_accept_wrong_candidate_rejected() {
         .ledger()
         .set_timestamp(START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS);
 
-    assert!(client(&ctx)
-        .try_accept_admin_transfer(&impostor)
-        .is_err());
+    assert!(client(&ctx).try_accept_admin_transfer(&impostor).is_err());
     // Admin unchanged.
     assert_eq!(client(&ctx).get_admin(), ctx.admin);
 }
@@ -1181,9 +1191,7 @@ fn test_accept_after_expiry_fails_and_clears_proposal() {
     client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
 
     // Jump past the entire acceptance window.
-    let expired_ts = START_TS
-        + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS
-        + ACCEPTANCE_WINDOW_SECS;
+    let expired_ts = START_TS + DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS + ACCEPTANCE_WINDOW_SECS;
     ctx.env.ledger().set_timestamp(expired_ts);
 
     assert_eq!(
@@ -1226,9 +1234,7 @@ fn test_cancel_by_non_admin_rejected() {
     let outsider = Address::generate(&ctx.env);
 
     client(&ctx).propose_admin_transfer(&ctx.admin, &candidate);
-    assert!(client(&ctx)
-        .try_cancel_admin_transfer(&outsider)
-        .is_err());
+    assert!(client(&ctx).try_cancel_admin_transfer(&outsider).is_err());
     // Proposal still there.
     assert!(client(&ctx).get_pending_admin_transfer().is_some());
 }

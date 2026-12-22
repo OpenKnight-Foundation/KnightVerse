@@ -6131,9 +6131,17 @@ mod tests {
         assert_eq!(result, Err(Ok(ContractError::DisputeAlreadyOpen)));
 
         // After the previous dispute is rejected, a new one is allowed.
-        client.reject_dispute(&first_id, &arbitrator, &Bytes::from_slice(&env, b"Rejected"));
+        client.reject_dispute(
+            &first_id,
+            &arbitrator,
+            &Bytes::from_slice(&env, b"Rejected"),
+        );
         let second_id = client.file_dispute(&game_id, &player1, &player2, &reason);
-        client.reject_dispute(&second_id, &arbitrator, &Bytes::from_slice(&env, b"Rejected"));
+        client.reject_dispute(
+            &second_id,
+            &arbitrator,
+            &Bytes::from_slice(&env, b"Rejected"),
+        );
 
         // Oversized reason is rejected.
         let oversized = Bytes::from_slice(&env, &[b'a'; 257]);

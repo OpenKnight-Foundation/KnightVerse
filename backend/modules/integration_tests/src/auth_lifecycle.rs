@@ -123,11 +123,14 @@ async fn full_authentication_lifecycle() {
         .to_string();
     let refresh_cookie = refresh_cookie
         .expect("login response did not set a refresh_token cookie");
-    let _ = access_token;
 
     // 5. Refresh using the cookie.
     let refresh_req = test::TestRequest::post()
         .uri("/v1/auth/refresh")
+        .insert_header((
+            actix_web::http::header::AUTHORIZATION,
+            format!("Bearer {access_token}"),
+        ))
         .cookie(refresh_cookie.clone())
         .to_request();
     let refresh_res = test::call_service(&app, refresh_req).await;

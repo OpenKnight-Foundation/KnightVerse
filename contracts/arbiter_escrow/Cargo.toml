@@ -16,7 +16,9 @@ testutils = ["soroban-sdk/testutils"]
 [dependencies]
 upgrade_timelock = { path = "../upgrade_timelock" }
 soroban-sdk = "21.0.0"
+common = { path = "../common" }
 
 [dev-dependencies]
 upgrade_timelock = { path = "../upgrade_timelock", features = ["testutils"] }
 soroban-sdk = { version = "21.0.0", features = ["testutils"] }
+common = { path = "../common", features = ["testutils"] }

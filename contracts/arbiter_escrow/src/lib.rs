@@ -13,6 +13,8 @@
 //! raised, returning each player's original stake.
 #![no_std]
 
+pub use common::two_step::PendingAdmin;
+use common::two_step::{ACCEPTANCE_WINDOW_SECS, DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
     Address, BytesN, Env, Symbol,
@@ -106,6 +108,12 @@ pub enum EscrowError {
     DuplicateArbiter = 25,
     /// The new arbiter is one of the match players
     ArbiterIsPlayer = 26,
+    /// No pending admin-transfer proposal exists
+    NoPendingAdminTransfer = 27,
+    /// The timelock on the admin transfer has not elapsed yet
+    TimelockNotElapsed = 28,
+    /// The admin-transfer acceptance window has expired
+    AdminTransferExpired = 29,
 }
 
 // =============================================================================
@@ -227,6 +235,8 @@ impl MatchEscrow {
 #[contracttype]
 pub enum DataKey {
     Admin,
+    /// Timelocked admin-transfer proposal (SC-183).
+    PendingAdmin,
     Escrow(u64),
     /// Recorded vote for a given match and arbiter (presence blocks double votes)
     ArbiterVote(u64, Address),
@@ -257,13 +267,79 @@ impl ArbiterEscrowContract {
         env.events().publish((symbol_short!("init"),), admin);
     }
 
-    /// Transfer the admin role.
-    pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
+    /// Propose an admin transfer. Overwrites any prior proposal.
+    ///
+    /// The new admin is **not** active until they call [`accept_admin_transfer`]
+    /// after the 48-hour timelock, so a typo or a wrong address can be
+    /// corrected by calling [`cancel_admin_transfer`] before acceptance.
+    pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
         current_admin.require_auth();
         Self::check_admin(&env, &current_admin);
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(DEFAULT_ADMIN_TRANSFER_TIMELOCK_SECS);
+        let expires_at = effective_at.saturating_add(ACCEPTANCE_WINDOW_SECS);
+        env.storage().instance().set(
+            &DataKey::PendingAdmin,
+            &PendingAdmin {
+                candidate: new_admin.clone(),
+                effective_at,
+                expires_at,
+            },
+        );
+        env.events().publish(
+            (symbol_short!("adm_prop"),),
+            (new_admin, effective_at),
+        );
+    }
+
+    /// Accept a pending admin transfer. Only the named candidate may call this,
+    /// and only after the 48-hour timelock recorded in the proposal.
+    pub fn accept_admin_transfer(env: Env, candidate: Address) -> Result<(), EscrowError> {
+        candidate.require_auth();
+        let proposal = env
+            .storage()
+            .instance()
+            .get::<_, PendingAdmin>(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdminTransfer)?;
+
+        if proposal.candidate != candidate {
+            panic_with_error!(&env, EscrowError::NotAdmin);
+        }
+
+        let now = env.ledger().timestamp();
+        if now < proposal.effective_at {
+            return Err(EscrowError::TimelockNotElapsed);
+        }
+        if now >= proposal.expires_at {
+            env.storage().instance().remove(&DataKey::PendingAdmin);
+            return Err(EscrowError::AdminTransferExpired);
+        }
+
+        env.storage().instance().set(&DataKey::Admin, &candidate);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
         env.events()
-            .publish((symbol_short!("adm_xfer"),), new_admin);
+            .publish((symbol_short!("adm_xfer"),), candidate);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Only the current admin may cancel.
+    pub fn cancel_admin_transfer(env: Env, current_admin: Address) -> Result<(), EscrowError> {
+        current_admin.require_auth();
+        Self::check_admin(&env, &current_admin);
+        if !env.storage().instance().has(&DataKey::PendingAdmin) {
+            return Err(EscrowError::NoPendingAdminTransfer);
+        }
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("adm_cncl"),), current_admin);
+        Ok(())
+    }
+
+    /// Return the pending admin-transfer proposal, if any.
+    pub fn get_pending_admin_transfer(env: Env) -> Option<PendingAdmin> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// Get the contract admin.

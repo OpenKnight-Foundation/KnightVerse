@@ -101,7 +101,6 @@ export default function AnalyticsCharts({ data, range }: AnalyticsChartsProps) {
   if (!data.length) {
     return (
       <section
-        role="region"
         aria-label="Player analytics charts"
         className="grid gap-6 xl:grid-cols-2"
       >
@@ -118,9 +117,8 @@ export default function AnalyticsCharts({ data, range }: AnalyticsChartsProps) {
 
   return (
     // Two-column grid on extra-large screens, single column below that.
-    // `role` and `aria-label` make the dashboard a labelled landmark for screen readers.
+    // The labelled section is a landmark for screen readers.
     <section
-      role="region"
       aria-label="Player analytics charts"
       className="grid gap-6 xl:grid-cols-2"
     >

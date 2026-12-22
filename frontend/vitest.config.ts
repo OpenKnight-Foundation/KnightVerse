@@ -15,6 +15,19 @@ export default defineConfig({
         inline: ["@stellar/stellar-sdk", "@stellar/js-xdr"],
       },
     },
+    // FE-204 / #1862 — V8 coverage with thresholds set just below today's
+    // baseline so coverage can only go up over time.
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "lcov"],
+      reportOnFailure: true,
+      thresholds: {
+        statements: 60,
+        branches: 53,
+        functions: 55,
+        lines: 62,
+      },
+    },
   },
   resolve: {
     alias: {

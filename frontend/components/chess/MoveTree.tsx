@@ -49,17 +49,23 @@ const MoveTree: React.FC<MoveTreeProps> = ({
       const moveIndex = parentIndex === -1 ? index : parentIndex;
       return (
         <div key={index}>
-          <div 
+          <button
+            type="button"
             onClick={() => onMoveClick(moveIndex)} 
             style={{ 
               fontWeight: index === currentMoveIndex ? 'bold' : 'normal', 
               cursor: 'pointer',
               display: 'inline-block',
-              margin: '2px'
+              margin: '2px',
+              background: 'none',
+              border: 'none',
+              padding: 0,
+              color: 'inherit',
+              font: 'inherit',
             }}
           >
             {move.san}
-          </div>
+          </button>
           {move.variations && move.variations.length > 0 && (
             <div style={{ marginLeft: '20px', display: 'inline' }}>
               {move.variations.map((variation: MoveNode[], i: number) => (

@@ -776,7 +776,11 @@ impl GameContract {
         initial_board: Bytes,
     ) -> Result<u64, ContractError> {
         Self::check_not_paused(&env);
-        let max_stake: i128 = env.storage().instance().get(&MAX_STAKE).unwrap_or(1_000);
+        let max_stake: i128 = env
+            .storage()
+            .instance()
+            .get(&MAX_STAKE)
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         if wager_amount > max_stake {
             return Err(ContractError::StakeLimitExceeded);
         }
@@ -785,7 +789,7 @@ impl GameContract {
             .storage()
             .instance()
             .get(&MAX_PRIZE_POOL)
-            .unwrap_or(2_000);
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         let expected_pool = wager_amount
             .checked_mul(2)
             .ok_or(ContractError::InvalidAmount)?;
@@ -898,7 +902,11 @@ impl GameContract {
             return Err(ContractError::AlreadyJoined);
         }
 
-        let max_stake: i128 = env.storage().instance().get(&MAX_STAKE).unwrap_or(1_000);
+        let max_stake: i128 = env
+            .storage()
+            .instance()
+            .get(&MAX_STAKE)
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         if game.wager_amount > max_stake {
             return Err(ContractError::StakeLimitExceeded);
         }
@@ -907,7 +915,7 @@ impl GameContract {
             .storage()
             .instance()
             .get(&MAX_PRIZE_POOL)
-            .unwrap_or(2_000);
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         let total_pool = game
             .wager_amount
             .checked_mul(2)
@@ -1791,8 +1799,6 @@ impl GameContract {
         env.storage()
             .instance()
             .set(&TREASURY_ADDR, &treasury_address);
-        env.storage().instance().set(&MAX_STAKE, &1_000i128);
-        env.storage().instance().set(&MAX_PRIZE_POOL, &2_000i128);
     }
 
     /// Update the per-game maximum wager (admin only).

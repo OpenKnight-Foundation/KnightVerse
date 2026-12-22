@@ -3,6 +3,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
+import { LoadingSkeleton } from "@/components/ui/LoadingSkeleton";
 import { useParams } from "next/navigation";
 import { Chess } from "chess.js";
 import {
@@ -13,13 +15,23 @@ import { PgnExportArchive } from "@/components/chess/PgnExportArchive";
 import GameReviewSummary, {
   type MoveClass,
 } from "@/components/chess/GameReviewSummary";
-import CentipawnAdvantageChart, {
-  type EvaluatedPly,
-} from "@/components/chess/CentipawnAdvantageChart";
+import type { EvaluatedPly } from "@/components/chess/CentipawnAdvantageChart";
 import { analyseGame, type GameAnalysis } from "@/lib/gameAnalysis";
 import { useGameShortcuts } from "@/hook/useGameShortcuts";
 import { ShortcutsHelpDialog } from "@/components/ShortcutsHelpDialog";
 import { GameChatPanel } from "@/components/GameChatPanel";
+
+const CentipawnAdvantageChart = dynamic(
+  () => import("@/components/chess/CentipawnAdvantageChart"),
+  {
+    ssr: false,
+    loading: () => (
+      <div role="status" aria-label="Loading evaluation chart">
+        <LoadingSkeleton className="h-[240px] w-full" />
+      </div>
+    ),
+  },
+);
 
 /**
  * Game Review Page (FE-120, Issue #1361)

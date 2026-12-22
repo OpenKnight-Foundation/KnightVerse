@@ -923,13 +923,9 @@ mod tests {
         client.initialize(&admin);
 
         let metadata_hash = BytesN::from_array(&env, &[1u8; 32]);
-        let maximum_traits =
-            String::from_bytes(&env, &[b'a'; MAX_PERSONALITY_TRAITS_LEN as usize]);
+        let maximum_traits = String::from_bytes(&env, &[b'a'; MAX_PERSONALITY_TRAITS_LEN]);
         let nft_id = client.mint(&minter, &metadata_hash, &maximum_traits);
-        let oversized_traits = String::from_bytes(
-            &env,
-            &[b'a'; MAX_PERSONALITY_TRAITS_LEN as usize + 1],
-        );
+        let oversized_traits = String::from_bytes(&env, &[b'a'; MAX_PERSONALITY_TRAITS_LEN + 1]);
 
         assert!(client
             .try_mint(&minter, &metadata_hash, &oversized_traits)

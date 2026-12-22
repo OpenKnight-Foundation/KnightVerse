@@ -1,18 +1,18 @@
 //! Shared fixtures for the backend integration tests (BE-134).
-///
-// The flows under test (register → login → create game → join → move →
-// complete) are all stateful, and none of them are meaningfully exercised
-// against a mock, so every test here needs a real migrated PostgreSQL
-// instance. Tests skip cleanly when one is not configured, which keeps
-// `cargo test --workspace` green on a machine that has no database.
-//
-// ```sh
-// TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/knightverse_test \
-//   cargo test -p integration_tests
-// ```
-//
-// `.github/workflows/backend.yml` starts a `postgres:16` service and points
-// this variable at it, so CI runs the full suite.
+//!
+//! The flows under test (register → login → create game → join → move →
+//! complete) are all stateful, and none of them are meaningfully exercised
+//! against a mock, so every test here needs a real migrated PostgreSQL
+//! instance. Tests skip cleanly when one is not configured, which keeps
+//! `cargo test --workspace` green on a machine that has no database.
+//!
+//! ```sh
+//! TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/knightverse_test \
+//!   cargo test -p integration_tests
+//! ```
+//!
+//! `.github/workflows/backend.yml` starts a `postgres:16` service and points
+//! this variable at it, so CI runs the full suite.
 
 use actix_web::{test, web, App};
 use db::DbPool;
@@ -53,20 +53,20 @@ pub async fn migrated_pool() -> DbPool {
 
     let connection = Database::connect(options)
         .await
-        .unwrap_or_else(|e | panic!("failed to connect to TEST_DATABASE_URL: {e}"));
+        .unwrap_or_else(|e| panic!("failed to connect to TEST_DATABASE_URL: {e}"));
 
     // Migrations are idempotent, so several test binaries may share one
     // database without racing each other into a broken schema.
     <migration::Migrator as migration::MigratorTrait>::up(&connection, None)
         .await
-        .unwrap_or_else(|e | panic!("failed to run migrations: {e}"));
+        .unwrap_or_else(|e| panic!("failed to run migrations: {e}"));
 
     let arc = Arc::new(connection);
     DbPool::from_connections(arc.clone(), arc, false)
 }
 
 /// A player row plus the plaintext password needed to log in as them.
-# derive(Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct TestPlayer {
     pub id: Uuid,
     pub username: String,
@@ -81,7 +81,7 @@ pub async fn create_player(pool: &DbPool, username: &str, password: &str) -> Tes
     use sea_orm::Set;
 
     let hash = service::helper::password::hash_password(password)
-        .unwrap_or_else(|e | panic!("failed to hash password: {e}"));
+        .unwrap_or_else(|e| panic!("failed to hash password: {e}"));
 
     let model = player::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -104,7 +104,7 @@ pub async fn create_player(pool: &DbPool, username: &str, password: &str) -> Tes
     }
     .insert(pool.primary())
     .await
-    .unwrap_or_else(|e | panic!("failed to insert player {username}: {e}"));
+    .unwrap_or_else(|e| panic!("failed to insert player {username}: {e}"));
 
     TestPlayer {
         id: model.id,
@@ -206,9 +206,9 @@ pub async fn scalar_i64(pool: &DbPool, sql: &str) -> i64 {
             sql.to_string(),
         ))
         .await
-        .unwrap_or_else(|e | panic!("query failed ({sql}): {e}"))
+        .unwrap_or_else(|e| panic!("query failed ({sql}): {e}"))
         .unwrap_or_else(|| panic!("query returned no rows ({sql})"));
 
     row.try_get_by_index::<i64>(0)
-        .unwrap_or_else(|e | panic!("could not read a scalar from ({sql}): {e}"))
+        .unwrap_or_else(|e| panic!("could not read a scalar from ({sql}): {e}"))
 }

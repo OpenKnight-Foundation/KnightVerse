@@ -39,6 +39,7 @@ dependencies = [
 name = "arbiter_escrow"
 version = "0.1.0"
 dependencies = [
+ "common",
  "soroban-sdk",
  "upgrade_timelock",
 ]

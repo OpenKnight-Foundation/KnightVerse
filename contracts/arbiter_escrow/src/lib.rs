@@ -295,10 +295,8 @@ impl ArbiterEscrowContract {
                 expires_at,
             },
         );
-        env.events().publish(
-            (symbol_short!("adm_prop"),),
-            (new_admin, effective_at),
-        );
+        env.events()
+            .publish((symbol_short!("adm_prop"),), (new_admin, effective_at));
     }
 
     /// Accept a pending admin transfer. Only the named candidate may call this,
@@ -808,7 +806,6 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
-        Self::remove_dispute_from_all_arbiters(&env, &escrow);
 
         env.events().publish(
             (symbol_short!("vote"), match_id, arbiter),
@@ -926,11 +923,9 @@ impl ArbiterEscrowContract {
         let mut open_ids = Vec::new(&env);
 
         for index in start.min(ids.len())..end {
-            let match_id = ids.get(index);
-            let escrow: Option<MatchEscrow> = env
-                .storage()
-                .instance()
-                .get(&DataKey::Escrow(match_id));
+            let match_id = ids.get_unchecked(index);
+            let escrow: Option<MatchEscrow> =
+                env.storage().instance().get(&DataKey::Escrow(match_id));
             if let Some(escrow) = escrow {
                 if escrow.status == EscrowStatus::Disputed
                     && Self::is_arbiter(&escrow, &arbiter)
@@ -1036,7 +1031,7 @@ impl ArbiterEscrowContract {
         let ids = Self::dispute_ids_for_arbiter(env, arbiter);
         let mut remaining = Vec::new(env);
         for index in 0..ids.len() {
-            let id = ids.get(index);
+            let id = ids.get_unchecked(index);
             if id != match_id {
                 remaining.push_back(id);
             }

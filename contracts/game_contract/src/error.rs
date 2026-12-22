@@ -76,8 +76,6 @@ pub enum ContractError {
     AlreadyInitialized = 40,
     /// Contract has not been initialized yet
     NotInitialized = 41,
-    /// Contract admin address has already been set
-    AdminAlreadySet = 42,
     /// Caller is not the contract admin
     NotAdmin = 43,
     /// Contract is already paused
@@ -96,21 +94,22 @@ pub enum ContractError {
     ReentrantCall = 50,
     /// Admin key rotation already has a pending proposal (#890)
     AdminKeyAlreadyPending = 52,
-<<<<<<< HEAD
-    /// Stored admin public key is not a 32-byte ED25519 key.
-    InvalidAdminKey = 53,
-=======
     /// Multi-sig fee proposal is past its approval lifetime (#178)
     FeeProposalExpired = 51,
     /// Fee proposal is still within its approval lifetime (#178)
     FeeProposalNotExpired = 53,
-    /// Stake/prize-pool limits have not been configured yet (SC-176)
-    LimitsNotConfigured = 54,
+    /// Game already has an open dispute (SC-174)
+    DisputeAlreadyOpen = 54,
 }
 
 #[allow(non_upper_case_globals)]
 impl ContractError {
+    // The contract error enum is limited to 50 variants by the Soroban spec
+    // XDR definition, so legacy/redundant names are kept as aliases.
+    pub const AdminAlreadySet: Self = Self::AlreadyInitialized;
     pub const CircuitBreakerVoteNotFound: Self = Self::FeeProposalExpired;
     pub const InvalidAdminKey: Self = Self::FeeProposalNotExpired;
->>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
+    pub const DisputeReasonTooLong: Self = Self::InvalidConfig;
+    /// Stake/prize-pool limits have not been configured yet (SC-176).
+    pub const StakeLimitsNotConfigured: Self = Self::InvalidConfig;
 }

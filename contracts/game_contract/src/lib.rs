@@ -176,6 +176,9 @@ const PLAYER_ACTIVE_ESCROWS: Symbol = symbol_short!("PL_ACTV"); // Map<Address, 
 /// to prevent storage bloat attacks.
 const MAX_ACTIVE_ESCROWS: u32 = 100;
 
+/// Maximum size of a dispute reason payload in bytes (SC-174).
+pub const MAX_DISPUTE_REASON_LEN: u32 = 256;
+
 // Pausable extension (SC-11)
 const PAUSED: Symbol = symbol_short!("PAUSED"); // bool - whether contract is paused
 
@@ -383,19 +386,6 @@ impl GameContract {
 
     /// Propose a contract WASM upgrade. Restricted to the contract admin address.
     ///
-<<<<<<< HEAD
-    /// The caller must provide an ED25519 signature (from the backend signing
-    /// service) over `SHA256(wasm_hash)`.
-    pub fn upgrade(env: Env, wasm_hash: BytesN<32>, signature: BytesN<64>) {
-        let admin_pubkey = Self::admin_public_key(&env)
-            .unwrap_or_else(|error| panic_with_error!(&env, error));
-
-        let payload: Bytes = wasm_hash.clone().into();
-        let digest_bytesn: BytesN<32> = env.crypto().sha256(&payload).into();
-        let digest_bytes: Bytes = digest_bytesn.into();
-        env.crypto()
-            .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
-=======
     /// The proposal starts a timelock before [`Self::upgrade`] may apply it.
     pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
         admin.require_auth();
@@ -434,7 +424,6 @@ impl GameContract {
         if (env.ledger().sequence() as u64) < proposed_seq + ADMIN_TIMELOCK_DURATION as u64 {
             panic!("Upgrade timelock active");
         }
->>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         env.deployer().update_current_contract_wasm(wasm_hash);
         env.storage().instance().remove(&PENDING_UPGRADE_HASH);
@@ -1287,6 +1276,9 @@ impl GameContract {
     /// `Created` state (before `player2` joins). The staked wager is returned
     /// to `player1` and the game is marked `Completed` to prevent future joins.
     ///
+    /// This function is allowed while the contract is paused, because it only
+    /// returns the caller's own stake and cannot move funds to another party.
+    ///
     /// # Parameters
     /// - `game_id`  — ID of a game in `Created` state.
     /// - `player`   — Must equal `game.player1`; must authorise the call.
@@ -1299,7 +1291,6 @@ impl GameContract {
     /// - [`ContractError::GameAlreadyCompleted`] — Game has already progressed past `Created`.
     /// - [`ContractError::NotPlayer`]            — `player` is not `player1`.
     pub fn cancel_game(env: Env, game_id: u64, player: Address) -> Result<(), ContractError> {
-        Self::check_not_paused(&env);
         let mut games: Map<u64, Game> = env
             .storage()
             .instance()
@@ -1760,8 +1751,8 @@ impl GameContract {
     ///
     /// Must be called exactly once after [`initialize_token`]. Sets the ED25519
     /// backend public key, seeds the treasury, and configures the protocol fee
-    /// and treasury address. Also sets the default `MAX_STAKE` (1 000) and
-    /// `MAX_PRIZE_POOL` (2 000).
+    /// and treasury address. Stake limits are not defaulted: call
+    /// [`Self::set_max_stake`] and [`Self::set_max_prize_pool`] before games can be created.
     ///
     /// # Parameters
     /// - `admin`            — Contract administrator; must authorise the call.
@@ -2200,15 +2191,7 @@ impl GameContract {
         // 1. Load admin ED25519 public key (shared across all proofs)
         let admin_pubkey = Self::admin_public_key(&env)?;
 
-<<<<<<< HEAD
-        let mut nonces: Map<u64, bool> = env
-            .storage()
-            .instance()
-            .get(&USED_NONCE)
-            .unwrap_or(Map::new(&env));
-=======
         let mut next_nonces: Map<Address, u64> = Map::new(&env);
->>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         let mut balances: Map<Address, i128> = env
             .storage()
@@ -2412,6 +2395,8 @@ impl GameContract {
     /// - [`ContractError::NotPlayer`]               — `filer` or `against` is not a participant.
     /// - [`ContractError::InvalidMove`]             — `filer` and `against` are the same address.
     /// - [`ContractError::InsufficientDisputeFee`]  — `filer`'s balance < configured dispute fee.
+    /// - [`ContractError::DisputeAlreadyOpen`]      — Game already has a pending dispute.
+    /// - [`ContractError::DisputeReasonTooLong`]    — `reason` exceeds `MAX_DISPUTE_REASON_LEN`.
     ///
     /// # Events
     /// Emits `("dispute", "filed") → (dispute_id, filer)`.
@@ -2444,8 +2429,24 @@ impl GameContract {
         if against != game.player1 && Some(against.clone()) != game.player2 {
             return Err(ContractError::NotPlayer);
         }
+        if reason.len() > MAX_DISPUTE_REASON_LEN {
+            return Err(ContractError::DisputeReasonTooLong);
+        }
 
         filer.require_auth();
+
+        let mut disputes: Map<u64, Dispute> = env
+            .storage()
+            .instance()
+            .get(&DISPUTES)
+            .unwrap_or(Map::new(&env));
+
+        // Only one open (Pending) dispute is allowed per game (SC-174).
+        for (_, existing) in disputes.iter() {
+            if existing.game_id == game_id && existing.status == DisputeStatus::Pending {
+                return Err(ContractError::DisputeAlreadyOpen);
+            }
+        }
 
         Self::non_reentrant_enter(&env)?;
 
@@ -2479,11 +2480,6 @@ impl GameContract {
             resolution: None,
         };
 
-        let mut disputes: Map<u64, Dispute> = env
-            .storage()
-            .instance()
-            .get(&DISPUTES)
-            .unwrap_or(Map::new(&env));
         disputes.set(dispute_counter, dispute);
         env.storage().instance().set(&DISPUTES, &disputes);
 
@@ -4327,6 +4323,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         (client, signing_key)
     }
 
@@ -4370,6 +4368,8 @@ mod tests {
             &20u32, // 2 %
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // Create & join game with wager = 5 (pool = 10)
         let wager: i128 = 5;
@@ -4428,9 +4428,12 @@ mod tests {
             &20u32, // 2 %
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // Raise stake limit first so wager=500 is permitted
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 500; // pool = 1000
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4471,6 +4474,10 @@ mod tests {
         let admin = Address::generate(&env);
         client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&MAX_STAKE, &1_000i128);
+            env.storage().instance().set(&MAX_PRIZE_POOL, &2_000i128);
+        });
 
         let initial_wager: i128 = 100;
         let game_id = client.create_game(&player1, &initial_wager, &Bytes::new(&env));
@@ -4813,6 +4820,8 @@ mod tests {
         let treasury_addr = Address::generate(&env);
 
         client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
     }
 
@@ -4847,8 +4856,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4899,8 +4911,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4940,8 +4955,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4993,9 +5011,12 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5044,9 +5065,12 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5105,8 +5129,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5149,8 +5176,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5201,8 +5231,11 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5265,6 +5298,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let game_id = client.create_game(&player1, &wager, &Bytes::new(env));
         client.join_game(&game_id, &player2);
@@ -5523,6 +5557,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5592,6 +5627,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5640,9 +5676,12 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5696,6 +5735,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 500;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5740,6 +5780,8 @@ mod tests {
         client.initialize_token(&admin, &token_address);
         let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
         client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         let wager = 500;
         stellar_asset_client.mint(&player1, &wager);
@@ -5793,6 +5835,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 100;
@@ -5860,6 +5903,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 500;
@@ -5914,6 +5958,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
         assert!(game_id > 0);
     }
@@ -5941,6 +5987,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         env.as_contract(&contract_id, || {
             env.storage().instance().set(&R_GUARD, &1u32);
         });
@@ -5973,6 +6021,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // First call: create_game enters and exits guard
         let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
@@ -5981,5 +6031,126 @@ mod tests {
         client.join_game(&game_id, &player2);
         let game = client.get_game(&game_id);
         assert_eq!(game.state, GameState::InProgress);
+    }
+
+    // ── SC-177: Cancel unjoined game while paused ────────────────────────────
+
+    #[test]
+    fn test_cancel_game_allowed_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let token_client = TokenClient::new(&env, &token_address);
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
+
+        let wager: i128 = 100;
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
+        assert_eq!(token_client.balance(&player1), 900);
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+
+        // Cancelling an unjoined game returns the creator's own stake.
+        client.cancel_game(&game_id, &player1);
+        assert_eq!(token_client.balance(&player1), 1_000);
+        assert_eq!(client.get_game(&game_id).state, GameState::Completed);
+
+        // Other state-mutating functions stay blocked while paused.
+        let result = client.try_create_game(&player1, &wager, &Bytes::new(&env));
+        assert_eq!(result, Err(Ok(ContractError::ContractPaused)));
+    }
+
+    // ── SC-174: One open dispute per game and bounded reason ──────────────────
+
+    #[test]
+    fn test_file_dispute_one_open_per_game_and_reason_limit() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let issuer = Address::generate(&env);
+        let stellar_token = env.register_stellar_asset_contract_v2(issuer.clone());
+        let token_address = stellar_token.address();
+        let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+        let admin = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let arbitrator = Address::generate(&env);
+        let treasury_addr = Address::generate(&env);
+        stellar_asset_client.mint(&player1, &1_000i128);
+        stellar_asset_client.mint(&player2, &1_000i128);
+
+        let contract_id = env.register_contract(None, GameContract);
+        let client = GameContractClient::new(&env, &contract_id);
+        client.add_whitelisted_token(&admin, &token_address);
+        client.initialize_token(&admin, &token_address);
+        client.initialize_puzzle_rewards(
+            &admin,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &0i128,
+            &0u32,
+            &treasury_addr,
+        );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
+        client.configure_dispute_system(&admin, &arbitrator, &0i128);
+        client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
+
+        let wager: i128 = 100;
+        let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
+        client.join_game(&game_id, &player2);
+
+        let reason = Bytes::from_slice(&env, b"First dispute");
+        let first_id = client.file_dispute(&game_id, &player1, &player2, &reason);
+
+        // A second open dispute on the same game fails.
+        let result = client.try_file_dispute(&game_id, &player2, &player1, &reason);
+        assert_eq!(result, Err(Ok(ContractError::DisputeAlreadyOpen)));
+
+        // After the previous dispute is rejected, a new one is allowed.
+        client.reject_dispute(
+            &first_id,
+            &arbitrator,
+            &Bytes::from_slice(&env, b"Rejected"),
+        );
+        let second_id = client.file_dispute(&game_id, &player1, &player2, &reason);
+        client.reject_dispute(
+            &second_id,
+            &arbitrator,
+            &Bytes::from_slice(&env, b"Rejected"),
+        );
+
+        // Oversized reason is rejected.
+        let oversized = Bytes::from_slice(&env, &[b'a'; 257]);
+        let result = client.try_file_dispute(&game_id, &player1, &player2, &oversized);
+        assert_eq!(result, Err(Ok(ContractError::DisputeReasonTooLong)));
+
+        // Exactly at the limit is accepted.
+        let max_reason = Bytes::from_slice(&env, &[b'a'; 256]);
+        let third_id = client.file_dispute(&game_id, &player1, &player2, &max_reason);
+        assert_eq!(client.get_dispute(&third_id).game_id, game_id);
     }
 }

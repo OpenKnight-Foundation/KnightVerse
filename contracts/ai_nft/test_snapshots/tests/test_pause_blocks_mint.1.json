@@ -153,6 +153,14 @@
                       },
                       {
                         "key": {
+                          "symbol": "LIVE_SUP"
+                        },
+                        "val": {
+                          "u64": 0
+                        }
+                      },
+                      {
+                        "key": {
                           "symbol": "NFT_CNT"
                         },
                         "val": {

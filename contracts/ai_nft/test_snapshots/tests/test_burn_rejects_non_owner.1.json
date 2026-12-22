@@ -217,6 +217,14 @@
                       },
                       {
                         "key": {
+                          "symbol": "LIVE_SUP"
+                        },
+                        "val": {
+                          "u64": 1
+                        }
+                      },
+                      {
+                        "key": {
                           "symbol": "METADATA"
                         },
                         "val": {

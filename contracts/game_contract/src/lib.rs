@@ -383,6 +383,19 @@ impl GameContract {
 
     /// Propose a contract WASM upgrade. Restricted to the contract admin address.
     ///
+<<<<<<< HEAD
+    /// The caller must provide an ED25519 signature (from the backend signing
+    /// service) over `SHA256(wasm_hash)`.
+    pub fn upgrade(env: Env, wasm_hash: BytesN<32>, signature: BytesN<64>) {
+        let admin_pubkey = Self::admin_public_key(&env)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+
+        let payload: Bytes = wasm_hash.clone().into();
+        let digest_bytesn: BytesN<32> = env.crypto().sha256(&payload).into();
+        let digest_bytes: Bytes = digest_bytesn.into();
+        env.crypto()
+            .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
+=======
     /// The proposal starts a timelock before [`Self::upgrade`] may apply it.
     pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
         admin.require_auth();
@@ -421,6 +434,7 @@ impl GameContract {
         if (env.ledger().sequence() as u64) < proposed_seq + ADMIN_TIMELOCK_DURATION as u64 {
             panic!("Upgrade timelock active");
         }
+>>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         env.deployer().update_current_contract_wasm(wasm_hash);
         env.storage().instance().remove(&PENDING_UPGRADE_HASH);
@@ -2180,7 +2194,15 @@ impl GameContract {
         // 1. Load admin ED25519 public key (shared across all proofs)
         let admin_pubkey = Self::admin_public_key(&env)?;
 
+<<<<<<< HEAD
+        let mut nonces: Map<u64, bool> = env
+            .storage()
+            .instance()
+            .get(&USED_NONCE)
+            .unwrap_or(Map::new(&env));
+=======
         let mut next_nonces: Map<Address, u64> = Map::new(&env);
+>>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         let mut balances: Map<Address, i128> = env
             .storage()

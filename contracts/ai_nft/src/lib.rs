@@ -5,6 +5,9 @@ use soroban_sdk::{
     BytesN, Env, Map, String, Symbol,
 };
 
+/// Maximum size of `personality_traits`, measured in UTF-8 bytes.
+pub const MAX_PERSONALITY_TRAITS_LEN: usize = 1024;
+
 // AI NFT metadata structure
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -71,6 +74,8 @@ pub enum ContractError {
     NotApproved = 17,
     /// The base URI exceeds `MAX_BASE_URI_LEN` bytes
     BaseUriTooLong = 18,
+    /// Personality traits exceed `MAX_PERSONALITY_TRAITS_LEN` bytes
+    PersonalityTraitsTooLong = 19,
 }
 
 #[contracttype]
@@ -263,7 +268,9 @@ impl AINFTContract {
         }
     }
 
-    /// Mint a new AI NFT with metadata hash
+    /// Mint a new AI NFT with metadata hash.
+    ///
+    /// `personality_traits` is limited to `MAX_PERSONALITY_TRAITS_LEN` UTF-8 bytes.
     pub fn mint(
         env: Env,
         minter: Address,
@@ -274,6 +281,9 @@ impl AINFTContract {
         let admin = Self::admin(env.clone());
         admin.require_auth();
         minter.require_auth();
+        if personality_traits.len() > MAX_PERSONALITY_TRAITS_LEN as u32 {
+            return Err(ContractError::PersonalityTraitsTooLong);
+        }
 
         // Enforce the optional supply cap before allocating an id. Burned
         // tokens leave the live supply, so they free capacity under the cap.
@@ -636,6 +646,7 @@ impl AINFTContract {
 
     /// Update the personality traits and metadata hash for an existing NFT.
     /// Only the current owner or the original minter may call this.
+    /// `new_personality_traits` is limited to `MAX_PERSONALITY_TRAITS_LEN` UTF-8 bytes.
     pub fn update_metadata(
         env: Env,
         caller: Address,
@@ -657,6 +668,9 @@ impl AINFTContract {
         let is_minter = nft.minter == caller;
         if !is_owner && !is_minter {
             return Err(ContractError::NotAuthorized);
+        }
+        if new_personality_traits.len() > MAX_PERSONALITY_TRAITS_LEN as u32 {
+            return Err(ContractError::PersonalityTraitsTooLong);
         }
 
         // Bump version
@@ -895,6 +909,35 @@ mod tests {
         assert_eq!(retrieved.minter, minter);
         assert_eq!(retrieved.owner, minter);
         assert_eq!(retrieved.personality_traits, personality);
+    }
+
+    #[test]
+    fn test_personality_traits_length_is_enforced_on_mint_and_update() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let minter = Address::generate(&env);
+        let contract_id = env.register_contract(None, AINFTContract);
+        let client = AINFTContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        let metadata_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let maximum_traits =
+            String::from_bytes(&env, &[b'a'; MAX_PERSONALITY_TRAITS_LEN as usize]);
+        let nft_id = client.mint(&minter, &metadata_hash, &maximum_traits);
+        let oversized_traits = String::from_bytes(
+            &env,
+            &[b'a'; MAX_PERSONALITY_TRAITS_LEN as usize + 1],
+        );
+
+        assert!(client
+            .try_mint(&minter, &metadata_hash, &oversized_traits)
+            .is_err());
+        assert!(client
+            .try_update_metadata(&minter, &nft_id, &metadata_hash, &oversized_traits)
+            .is_err());
+        assert_eq!(client.metadata(&nft_id).personality_traits, maximum_traits);
     }
 
     // ── Pausable / SC-11 Tests ────────────────────────────────────────────────

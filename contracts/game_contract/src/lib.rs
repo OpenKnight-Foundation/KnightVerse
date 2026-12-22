@@ -4851,6 +4851,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -4903,6 +4905,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -4944,6 +4948,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -4997,6 +5003,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
@@ -5048,6 +5056,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
@@ -5109,6 +5119,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -5153,6 +5165,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -5205,6 +5219,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
 
@@ -5644,6 +5660,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
@@ -5920,6 +5938,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
         assert!(game_id > 0);
     }
@@ -5947,6 +5967,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         env.as_contract(&contract_id, || {
             env.storage().instance().set(&R_GUARD, &1u32);
         });
@@ -5979,6 +6001,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // First call: create_game enters and exits guard
         let game_id = client.create_game(&player1, &100, &Bytes::new(&env));
@@ -6018,6 +6042,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -6067,6 +6093,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
 

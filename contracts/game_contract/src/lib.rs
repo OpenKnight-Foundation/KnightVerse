@@ -1751,8 +1751,8 @@ impl GameContract {
     ///
     /// Must be called exactly once after [`initialize_token`]. Sets the ED25519
     /// backend public key, seeds the treasury, and configures the protocol fee
-    /// and treasury address. Also sets the default `MAX_STAKE` (1 000) and
-    /// `MAX_PRIZE_POOL` (2 000).
+    /// and treasury address. Stake limits are not defaulted: call
+    /// [`Self::set_max_stake`] and [`Self::set_max_prize_pool`] before games can be created.
     ///
     /// # Parameters
     /// - `admin`            — Contract administrator; must authorise the call.
@@ -4323,6 +4323,8 @@ mod tests {
             &0u32,
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         (client, signing_key)
     }
 
@@ -4366,6 +4368,8 @@ mod tests {
             &20u32, // 2 %
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // Create & join game with wager = 5 (pool = 10)
         let wager: i128 = 5;
@@ -4424,6 +4428,8 @@ mod tests {
             &20u32, // 2 %
             &treasury_addr,
         );
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         // Raise stake limit first so wager=500 is permitted
         client.set_max_stake(&admin, &1_000i128);
@@ -4809,6 +4815,8 @@ mod tests {
         let treasury_addr = Address::generate(&env);
 
         client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
     }
 
@@ -5736,6 +5744,8 @@ mod tests {
         client.initialize_token(&admin, &token_address);
         let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
         client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
+        client.set_max_stake(&admin, &1_000);
+        client.set_max_prize_pool(&admin, &2_000);
 
         let wager = 500;
         stellar_asset_client.mint(&player1, &wager);

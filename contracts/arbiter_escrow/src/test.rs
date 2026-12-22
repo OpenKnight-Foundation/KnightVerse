@@ -325,9 +325,9 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
 
     let page = client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50);
     assert_eq!(page.len(), 3);
-    assert_eq!(page.get(0), 60);
-    assert_eq!(page.get(1), 61);
-    assert_eq!(page.get(2), 62);
+    assert_eq!(page.get(0), Some(60));
+    assert_eq!(page.get(1), Some(61));
+    assert_eq!(page.get(2), Some(62));
     assert_eq!(
         client(&ctx).open_disputes_for(&ctx.arbiter_1, &1, &1).get(0),
         61
@@ -336,7 +336,7 @@ fn test_open_disputes_for_tracks_only_outstanding_votes() {
     client(&ctx).vote(&60, &ctx.arbiter_1, &VoteChoice::PlayerA);
     let page = client(&ctx).open_disputes_for(&ctx.arbiter_1, &0, &50);
     assert_eq!(page.len(), 2);
-    assert_eq!(page.get(0), 61);
+    assert_eq!(page.get(0), Some(61));
 
     client(&ctx).replace_arbiter(&61, &ctx.admin, &ctx.arbiter_2, &ctx.outsider);
     assert_eq!(

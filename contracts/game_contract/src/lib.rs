@@ -4433,6 +4433,7 @@ mod tests {
 
         // Raise stake limit first so wager=500 is permitted
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 500; // pool = 1000
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4473,6 +4474,10 @@ mod tests {
         let admin = Address::generate(&env);
         client.add_whitelisted_token(&admin, &token_address);
         client.initialize_token(&admin, &token_address);
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&MAX_STAKE, &1_000i128);
+            env.storage().instance().set(&MAX_PRIZE_POOL, &2_000i128);
+        });
 
         let initial_wager: i128 = 100;
         let game_id = client.create_game(&player1, &initial_wager, &Bytes::new(&env));
@@ -4855,6 +4860,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4909,6 +4915,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -4952,6 +4959,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &1000u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5008,6 +5016,7 @@ mod tests {
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5061,6 +5070,7 @@ mod tests {
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5123,6 +5133,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5169,6 +5180,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5223,6 +5235,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_timeout(&admin, &100u64);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5285,6 +5298,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let game_id = client.create_game(&player1, &wager, &Bytes::new(env));
         client.join_game(&game_id, &player2);
@@ -5543,6 +5557,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5612,6 +5627,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5665,6 +5681,7 @@ mod tests {
         client.configure_dispute_system(&admin, &arbitrator, &50i128);
         client.configure_dispute_system(&admin, &arbitrator, &25i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5718,6 +5735,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 500;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
@@ -5817,6 +5835,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 100;
@@ -5884,6 +5903,7 @@ mod tests {
             &treasury_addr,
         );
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
         client.configure_tournament_timelock(&admin, &100u64);
 
         let wager: i128 = 500;
@@ -6097,6 +6117,7 @@ mod tests {
         client.set_max_prize_pool(&admin, &2_000);
         client.configure_dispute_system(&admin, &arbitrator, &0i128);
         client.set_max_stake(&admin, &1_000i128);
+        client.set_max_prize_pool(&admin, &2_000i128);
 
         let wager: i128 = 100;
         let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));

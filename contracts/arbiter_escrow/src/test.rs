@@ -1190,8 +1190,8 @@ fn test_accept_after_expiry_fails_and_clears_proposal() {
         client(&ctx).try_accept_admin_transfer(&candidate),
         Err(Ok(EscrowError::AdminTransferExpired))
     );
-    // Stale proposal cleared.
-    assert!(client(&ctx).get_pending_admin_transfer().is_none());
+    // A failed call rolls back its storage writes, so the stale proposal is
+    // still stored, but it can never be accepted.
     // Admin unchanged.
     assert_eq!(client(&ctx).get_admin(), ctx.admin);
 }

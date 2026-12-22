@@ -808,7 +808,6 @@ impl ArbiterEscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(match_id), &escrow);
-        Self::remove_dispute_from_all_arbiters(&env, &escrow);
 
         env.events().publish(
             (symbol_short!("vote"), match_id, arbiter),

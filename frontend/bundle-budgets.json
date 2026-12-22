@@ -4,10 +4,11 @@
   "/play/page": 1350,
   "/dashboard/page": 1260,
   "/puzzles/page": 1290,
-  "/profile/page": 1800,
-  "/player/[username]/page": 1690,
+  "/profile/page": 1380,
+  "/player/[username]/page": 1260,
   "/watch/page": 760,
   "/openings/page": 730,
   "/leaderboard/page": 690,
-  "/tournament/page": 730
+  "/tournament/page": 730,
+  "/game/[id]/review/page": 820
 }

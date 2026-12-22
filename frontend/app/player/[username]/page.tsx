@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { EloRatingChart, type EloDataPoint } from "@/components/profile/EloRatingChart";
+import dynamic from "next/dynamic";
+import type { EloDataPoint } from "@/components/profile/EloRatingChart";
 import { LoadingSkeleton } from "@/components/ui/LoadingSkeleton";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/authContext";
@@ -19,6 +20,19 @@ import {
   type PlayerProfile,
   type RecentGame,
 } from "@/lib/playerProfileService";
+
+const EloRatingChart = dynamic(
+  () => import("@/components/profile/EloRatingChart").then((module) => module.EloRatingChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div role="status" aria-label="Loading rating chart" className="rounded-xl border border-gray-700/30 p-6">
+        <LoadingSkeleton className="mb-6 h-5 w-48" />
+        <LoadingSkeleton className="h-[260px] w-full" />
+      </div>
+    ),
+  },
+);
 
 const RESULT_STYLE: Record<RecentGame["result"], string> = {
   win: "text-emerald-300 bg-emerald-500/10 border-emerald-500/30",

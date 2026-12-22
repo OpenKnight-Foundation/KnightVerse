@@ -52,7 +52,6 @@ export default function StatCard({
 
   return (
     <article
-      role="article"
       aria-label={label}
       className={cn(
         "animate-scale-in rounded-xl border border-gray-700/30 bg-gray-800/40 p-5 shadow-lg shadow-black/10",

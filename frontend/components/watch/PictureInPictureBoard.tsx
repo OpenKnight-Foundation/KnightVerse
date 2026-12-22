@@ -18,6 +18,9 @@ import {
 import { truncateAddress } from "@/lib/spectatorUtils";
 import { cn } from "@/lib/utils";
 
+/* eslint-disable jsx-a11y/no-noninteractive-element-interactions -- The dialog is the intentional pointer drag surface. */
+/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- The draggable dialog must receive keyboard focus. */
+
 const TITLEBAR_HEIGHT = 28;
 const EVAL_BAR_HEIGHT = 4;
 const MOVE_LINE_HEIGHT = 18;
@@ -160,6 +163,7 @@ export function PictureInPictureBoard({
     }
   }
 
+  // This dialog is also the intentional drag surface for the floating board.
   return (
     <div
       role="dialog"

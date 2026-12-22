@@ -383,6 +383,19 @@ impl GameContract {
 
     /// Propose a contract WASM upgrade. Restricted to the contract admin address.
     ///
+<<<<<<< HEAD
+    /// The caller must provide an ED25519 signature (from the backend signing
+    /// service) over `SHA256(wasm_hash)`.
+    pub fn upgrade(env: Env, wasm_hash: BytesN<32>, signature: BytesN<64>) {
+        let admin_pubkey = Self::admin_public_key(&env)
+            .unwrap_or_else(|error| panic_with_error!(&env, error));
+
+        let payload: Bytes = wasm_hash.clone().into();
+        let digest_bytesn: BytesN<32> = env.crypto().sha256(&payload).into();
+        let digest_bytes: Bytes = digest_bytesn.into();
+        env.crypto()
+            .ed25519_verify(&admin_pubkey, &digest_bytes, &signature);
+=======
     /// The proposal starts a timelock before [`Self::upgrade`] may apply it.
     pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
         admin.require_auth();
@@ -421,6 +434,7 @@ impl GameContract {
         if (env.ledger().sequence() as u64) < proposed_seq + ADMIN_TIMELOCK_DURATION as u64 {
             panic!("Upgrade timelock active");
         }
+>>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         env.deployer().update_current_contract_wasm(wasm_hash);
         env.storage().instance().remove(&PENDING_UPGRADE_HASH);
@@ -773,7 +787,11 @@ impl GameContract {
         initial_board: Bytes,
     ) -> Result<u64, ContractError> {
         Self::check_not_paused(&env);
-        let max_stake: i128 = env.storage().instance().get(&MAX_STAKE).unwrap_or(1_000);
+        let max_stake: i128 = env
+            .storage()
+            .instance()
+            .get(&MAX_STAKE)
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         if wager_amount > max_stake {
             return Err(ContractError::StakeLimitExceeded);
         }
@@ -782,7 +800,7 @@ impl GameContract {
             .storage()
             .instance()
             .get(&MAX_PRIZE_POOL)
-            .unwrap_or(2_000);
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         let expected_pool = wager_amount
             .checked_mul(2)
             .ok_or(ContractError::InvalidAmount)?;
@@ -895,7 +913,11 @@ impl GameContract {
             return Err(ContractError::AlreadyJoined);
         }
 
-        let max_stake: i128 = env.storage().instance().get(&MAX_STAKE).unwrap_or(1_000);
+        let max_stake: i128 = env
+            .storage()
+            .instance()
+            .get(&MAX_STAKE)
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         if game.wager_amount > max_stake {
             return Err(ContractError::StakeLimitExceeded);
         }
@@ -904,7 +926,7 @@ impl GameContract {
             .storage()
             .instance()
             .get(&MAX_PRIZE_POOL)
-            .unwrap_or(2_000);
+            .ok_or(ContractError::StakeLimitsNotConfigured)?;
         let total_pool = game
             .wager_amount
             .checked_mul(2)
@@ -1786,8 +1808,6 @@ impl GameContract {
         env.storage()
             .instance()
             .set(&TREASURY_ADDR, &treasury_address);
-        env.storage().instance().set(&MAX_STAKE, &1_000i128);
-        env.storage().instance().set(&MAX_PRIZE_POOL, &2_000i128);
     }
 
     /// Update the per-game maximum wager (admin only).
@@ -2180,7 +2200,15 @@ impl GameContract {
         // 1. Load admin ED25519 public key (shared across all proofs)
         let admin_pubkey = Self::admin_public_key(&env)?;
 
+<<<<<<< HEAD
+        let mut nonces: Map<u64, bool> = env
+            .storage()
+            .instance()
+            .get(&USED_NONCE)
+            .unwrap_or(Map::new(&env));
+=======
         let mut next_nonces: Map<Address, u64> = Map::new(&env);
+>>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 
         let mut balances: Map<Address, i128> = env
             .storage()

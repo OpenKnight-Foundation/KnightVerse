@@ -169,7 +169,8 @@ const ChessboardComponent: React.FC<ChessboardComponentProps> = ({
   const arrowAnchorRef = useRef<string | null>(null);
   const arrowIdRef = useRef(0);
 
-  const [mounted, setMounted] = useState(typeof window !== "undefined");
+  // Keep the server and first client render identical now that the 2D board is eager.
+  const [mounted, setMounted] = useState(false);
   const [boardWidth] = useState(560);
   const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
   const [hoveredSquare, setHoveredSquare] = useState<string | null>(null);
@@ -741,6 +742,7 @@ const ChessboardComponent: React.FC<ChessboardComponentProps> = ({
         ref={boardRef}
         className="chessboard-container w-full mx-auto relative"
         role="grid"
+        tabIndex={0}
         aria-label={
           ariaLabel ||
           `Chess board, ${orientation === "white" ? "White" : "Black"} perspective`

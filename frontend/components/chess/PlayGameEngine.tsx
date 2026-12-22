@@ -2,6 +2,8 @@
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import dynamic from "next/dynamic";
+import ChessboardComponent from "@/components/chess/ChessboardComponent";
+import { BoardSkeleton } from "@/components/ui/LoadingSkeleton";
 import { Chess } from "chess.js";
 import { useParams, useRouter } from "next/navigation";
 import { useChessSocket, projectClock } from "@/hook/useChessSocket";
@@ -45,32 +47,16 @@ import {
 import { ClaimWinningsPanel } from "@/components/ClaimWinningsPanel";
 import { useClaimWinnings } from "@/hook/useClaimWinnings";
 
-const ChessboardComponent = dynamic(
-  () => import("@/components/chess/ChessboardComponent"),
+const ChessboardWebGL3D = dynamic(
+  () => import("@/components/chess/ChessboardWebGL3D").then((m) => m.ChessboardWebGL3D),
   {
     ssr: false,
     loading: () => (
-      <div className="aspect-square w-full max-w-[560px] rounded-md border-2 border-gray-700/50 p-1">
-        <div className="grid grid-cols-8 grid-rows-8 gap-0 w-full h-full">
-          {Array.from({ length: 64 }).map((_, i) => (
-            <div
-              key={i}
-              className={`${
-                (Math.floor(i / 8) + (i % 8)) % 2 === 0
-                  ? "bg-gray-700/30"
-                  : "bg-gray-600/20"
-              } rounded-sm shimmer-bg`}
-            />
-          ))}
-        </div>
+      <div role="status" aria-label="Loading 3D board">
+        <BoardSkeleton />
       </div>
     ),
   },
-);
-
-const ChessboardWebGL3D = dynamic(
-  () => import("@/components/chess/ChessboardWebGL3D").then((m) => m.ChessboardWebGL3D),
-  { ssr: false },
 );
 
 type GameStatus =

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { EloRatingChart, type EloDataPoint } from "@/components/profile/EloRatingChart";
+import dynamic from "next/dynamic";
+import type { EloDataPoint } from "@/components/profile/EloRatingChart";
 import { SessionManager } from "@/components/profile/SessionManager";
 import LinkedWalletSettings from "@/components/LinkedWalletSettings";
 import { GameSidebar } from "@/components/GameSidebar";
@@ -14,6 +15,19 @@ import { useEloStats } from "@/hook/useEloStats";
 import { useOnChainTitle } from "@/hook/useOnChainTitle";
 import { endpoints } from "@/lib/api";
 import { truncateAddress } from "@/lib/utils";
+
+const EloRatingChart = dynamic(
+  () => import("@/components/profile/EloRatingChart").then((module) => module.EloRatingChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div role="status" aria-label="Loading rating chart" className="rounded-xl border border-gray-700/30 p-6">
+        <LoadingSkeleton className="mb-6 h-5 w-48" />
+        <LoadingSkeleton className="h-[260px] w-full" />
+      </div>
+    ),
+  },
+);
 
 /**
  * Player profile (FE-131 / #1372).

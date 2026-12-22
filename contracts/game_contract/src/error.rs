@@ -96,14 +96,21 @@ pub enum ContractError {
     ReentrantCall = 50,
     /// Admin key rotation already has a pending proposal (#890)
     AdminKeyAlreadyPending = 52,
+<<<<<<< HEAD
+    /// Stored admin public key is not a 32-byte ED25519 key.
+    InvalidAdminKey = 53,
+=======
     /// Multi-sig fee proposal is past its approval lifetime (#178)
     FeeProposalExpired = 51,
     /// Fee proposal is still within its approval lifetime (#178)
     FeeProposalNotExpired = 53,
+    /// Stake/prize-pool limits have not been configured yet (SC-176)
+    LimitsNotConfigured = 54,
 }
 
 #[allow(non_upper_case_globals)]
 impl ContractError {
     pub const CircuitBreakerVoteNotFound: Self = Self::FeeProposalExpired;
     pub const InvalidAdminKey: Self = Self::FeeProposalNotExpired;
+>>>>>>> 8cc9a823affca90a576ff96762b26f97cb733a49
 }

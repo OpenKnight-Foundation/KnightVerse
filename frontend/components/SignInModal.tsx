@@ -115,15 +115,19 @@ export function SignInModal({ open, onOpenChange, isOpen, onClose }: SignInModal
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4"
-      onClick={close}
     >
+      <button
+        type="button"
+        aria-label="Close sign in dialog"
+        className="absolute inset-0 cursor-default"
+        onClick={close}
+      />
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="sign-in-modal-title"
         data-testid="sign-in-modal"
-        className="w-full max-w-sm rounded-lg border border-border bg-card p-6 shadow-xl"
-        onClick={(event) => event.stopPropagation()}
+        className="relative z-10 w-full max-w-sm rounded-lg border border-border bg-card p-6 shadow-xl"
       >
         <h2 id="sign-in-modal-title" className="mb-4 text-lg font-semibold">
           {title}

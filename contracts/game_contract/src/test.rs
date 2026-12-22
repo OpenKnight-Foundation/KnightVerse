@@ -300,6 +300,10 @@ fn test_set_max_stake() {
     let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
     client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
 
+    // Explicitly configure stake limits (no silent raw-unit defaults)
+    client.set_max_stake(&admin, &500);
+    client.set_max_prize_pool(&admin, &1_000);
+
     // Set limit to 500
     client.set_max_stake(&admin, &500);
 
@@ -325,6 +329,9 @@ fn test_set_max_stake_rejects_non_admin() {
     let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
 
     client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &0u32, &treasury_addr);
+    // Configure limits so the failure is attributable to non-admin auth, not missing limits.
+    client.set_max_stake(&admin, &1_000i128);
+    client.set_max_prize_pool(&admin, &2_000i128);
     let res = client.try_set_max_stake(&attacker, &1_000i128);
     assert!(res.is_err());
 }
@@ -354,6 +361,10 @@ fn test_payout_with_fee() {
     // Initialize Puzzle Rewards/Fees
     let admin_key = Bytes::from_slice(&env, &[0u8; 32]);
     client.initialize_puzzle_rewards(&admin, &admin_key, &0i128, &20u32, &treasury_addr); // 2% fee (20 bips)
+
+    // Configure explicit stake limits (no silent raw-unit defaults)
+    client.set_max_stake(&admin, &1_000i128);
+    client.set_max_prize_pool(&admin, &2_000i128);
 
     let wager = 500; // Total pool 1000
     stellar_asset_client.mint(&player1, &wager);
@@ -801,6 +812,10 @@ fn setup_in_progress_game<'a>(
         &treasury_addr,
     );
 
+    // Configure explicit stake limits (no silent raw-unit defaults)
+    client.set_max_stake(&admin, &1_000i128);
+    client.set_max_prize_pool(&admin, &2_000i128);
+
     let wager = 100;
     stellar_asset_client.mint(&player1, &wager);
     stellar_asset_client.mint(&player2, &wager);
@@ -888,6 +903,10 @@ fn test_submit_move_game_not_in_progress() {
         &0u32,
         &treasury_addr,
     );
+
+    // Configure explicit stake limits (no silent raw-unit defaults)
+    client.set_max_stake(&admin, &1_000i128);
+    client.set_max_prize_pool(&admin, &2_000i128);
 
     let wager = 100;
     stellar_asset_client.mint(&player1, &wager);
@@ -1475,6 +1494,10 @@ fn test_reentrancy_guard_claim_win() {
     client.add_whitelisted_token(&admin, &token_address);
     client.initialize_token(&admin, &token_address);
 
+    // Configure explicit stake limits (no silent raw-unit defaults)
+    client.set_max_stake(&admin, &1_000i128);
+    client.set_max_prize_pool(&admin, &2_000i128);
+
     let player1 = Address::generate(&env);
     let player2 = Address::generate(&env);
     let wager: i128 = 100;
@@ -1591,4 +1614,88 @@ mod admin_key_rotation_tests {
         let res = client.try_propose_new_admin_key(&admin, &key2);
         assert!(res.is_err());
     }
+}
+
+// ── SC-176: Stake limit defaults / token decimals ────────────────────────────
+//
+// Approach chosen: **require explicit limits**. `create_game` and `join_game`
+// refuse to operate until the admin has configured both `MAX_STAKE` and
+// `MAX_PRIZE_POOL` via `set_max_stake` / `set_max_prize_pool`, returning the
+// typed `ContractError::StakeLimitsNotConfigured` error. Silent raw-unit
+// defaults (1_000 / 2_000) are removed because they are meaningless for tokens
+// with decimals (e.g. 7-decimal tokens make 1_000 raw units = 0.0001 tokens).
+
+#[test]
+fn test_create_game_rejected_when_limits_not_configured() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GameContract);
+    let client = GameContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+
+    let stellar_token = env.register_stellar_asset_contract_v2(issuer);
+    let token_address = stellar_token.address();
+    let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+    client.add_whitelisted_token(&admin, &token_address);
+    client.initialize_token(&admin, &token_address);
+    client.initialize_puzzle_rewards(
+        &admin,
+        &Bytes::from_slice(&env, &[0u8; 32]),
+        &0i128,
+        &0u32,
+        &treasury_addr,
+    );
+
+    let wager: i128 = 1_000;
+    stellar_asset_client.mint(&player1, &wager);
+
+    // Fresh deployment: limits are not configured, so staked games must be refused.
+    let res = client.try_create_game(&player1, &wager, &Bytes::new(&env));
+    assert_eq!(res, Err(Ok(ContractError::StakeLimitsNotConfigured)));
+}
+
+#[test]
+fn test_seven_decimal_token_requires_explicit_limits() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GameContract);
+    let client = GameContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let issuer = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+
+    // A 7-decimal token: 1 whole token == 10_000_000 raw units.
+    let stellar_token = env.register_stellar_asset_contract_v2(issuer);
+    let token_address = stellar_token.address();
+    let stellar_asset_client = StellarAssetClient::new(&env, &token_address);
+
+    client.add_whitelisted_token(&admin, &token_address);
+    client.initialize_token(&admin, &token_address);
+    client.initialize_puzzle_rewards(
+        &admin,
+        &Bytes::from_slice(&env, &[0u8; 32]),
+        &0i128,
+        &0u32,
+        &treasury_addr,
+    );
+
+    // A realistic wager of 1 whole token (10_000_000 raw units) must be rejected
+    // before limits are configured — proving raw-unit defaults are gone.
+    let wager: i128 = 10_000_000;
+    stellar_asset_client.mint(&player1, &wager);
+    let res = client.try_create_game(&player1, &wager, &Bytes::new(&env));
+    assert_eq!(res, Err(Ok(ContractError::StakeLimitsNotConfigured)));
+
+    // After configuring limits appropriate for a 7-decimal token, the game is created.
+    client.set_max_stake(&admin, &10_000_000);
+    client.set_max_prize_pool(&admin, &20_000_000);
+    let game_id = client.create_game(&player1, &wager, &Bytes::new(&env));
+    assert_eq!(game_id, 1);
 }

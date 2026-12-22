@@ -104,6 +104,8 @@ pub enum ContractError {
     FeeProposalExpired = 51,
     /// Fee proposal is still within its approval lifetime (#178)
     FeeProposalNotExpired = 53,
+    /// Stake/prize-pool limits have not been configured yet (SC-176)
+    LimitsNotConfigured = 54,
 }
 
 #[allow(non_upper_case_globals)]

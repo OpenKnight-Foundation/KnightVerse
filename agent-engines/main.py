@@ -566,78 +566,123 @@ class AgentEngineOrchestrator:
         
         return result
 
+
+import asyncio
+import json
+import signal
+import sys
+
+SHUTDOWN_TIMEOUT = 30
+
+
 async def main() -> None:
     """Start the decentralized agent engine orchestrator."""
     orchestrator = AgentEngineOrchestrator()
     await orchestrator.start()
-    
-    logger.info(f"Decentralized Engine Orchestrator started on node {orchestrator.decentralized.node_id}")
-    
-    # Set up shutdown event to trigger graceful shutdown
+
+    logger.info(
+        "Decentralized Engine Orchestrator started on node %s",
+        orchestrator.decentralized.node_id,
+    )
+
     shutdown_event = asyncio.Event()
-    
-    # Define signal handler to trigger graceful shutdown
-    def handle_shutdown_signal():
+
+    def handle_shutdown_signal() -> None:
+        """Trigger graceful shutdown when a termination signal is received."""
         logger.info("Received shutdown signal, initiating graceful shutdown")
         shutdown_event.set()
-    
-    # Register signal handlers for SIGINT and SIGTERM
+
     loop = asyncio.get_running_loop()
-    for signal_name in ('SIGINT', 'SIGTERM'):
-        loop.add_signal_handler(
-            getattr(signal, signal_name),
-            handle_shutdown_signal
-        )
-    
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, handle_shutdown_signal)
+
     try:
-        # Wait for shutdown signal
         await shutdown_event.wait()
     finally:
-        # Wait for active evaluations to complete with a 30 second timeout
-        logger.info("Waiting for active evaluations to complete (timeout: 30s)")
+        logger.info(
+            "Waiting for active evaluations to complete (timeout: %ss)",
+            SHUTDOWN_TIMEOUT,
+        )
+
         try:
-            await asyncio.wait_for(orchestrator.shutdown(), timeout=30)
+            await asyncio.wait_for(
+                orchestrator.shutdown(),
+                timeout=SHUTDOWN_TIMEOUT,
+            )
             logger.info("Orchestrator shut down gracefully")
+
         except asyncio.TimeoutError:
-            logger.error("Timed out waiting for active evaluations to complete, forcing shutdown")
-            # Force shutdown even if tasks are still running
+            logger.error(
+                "Timed out waiting for active evaluations to complete, "
+                "forcing shutdown"
+            )
             await orchestrator.shutdown()
-        except Exception as e:
-            logger.error(f"Error during shutdown: {str(e)}")
 
-async def run_demonstration():
+        except Exception:
+            logger.exception("Error during orchestrator shutdown")
+
+
+async def run_demonstration() -> None:
+    """Run a demonstration of concurrent AI engine provisioning."""
     orchestrator = AgentEngineOrchestrator(node_id="demo-node")
+
     await orchestrator.start()
-    
-    # Define a high-performance configuration
-    pro_config = EngineConfig(
-        engine_type=EngineType.STOCKFISH,
-        threads=4,
-        memory_mb=1024,
-        custom_params={"Skill Level": 20}
-    )
 
-    # Deploy multiple engines concurrently with different resource tiers
-    logger.info("Starting concurrent deployment of AI co-pilots...")
-    await asyncio.gather(
-        orchestrator.provision_engine("copilot-alpha", pro_config, ResourceTier.HIGH),
-        orchestrator.provision_engine("copilot-beta", EngineConfig(EngineType.MAIA), ResourceTier.STANDARD)
-    )
+    try:
+        pro_config = EngineConfig(
+            engine_type=EngineType.STOCKFISH,
+            threads=4,
+            memory_mb=1024,
+            custom_params={"Skill Level": 20},
+        )
 
-    print("\n--- Final Orchestration State ---")
-    print(json.dumps(orchestrator.get_orchestration_state(), indent=2))
-    
-    print("\n--- Resource Metrics ---")
-    print(json.dumps(orchestrator.get_resource_metrics(), indent=2, default=str))
-    
-    await orchestrator.shutdown()
+        logger.info("Starting concurrent deployment of AI co-pilots...")
+
+        await asyncio.gather(
+            orchestrator.provision_engine(
+                "copilot-alpha",
+                pro_config,
+                ResourceTier.HIGH,
+            ),
+            orchestrator.provision_engine(
+                "copilot-beta",
+                EngineConfig(EngineType.MAIA),
+                ResourceTier.STANDARD,
+            ),
+        )
+
+        print("\n--- Final Orchestration State ---")
+        print(
+            json.dumps(
+                orchestrator.get_orchestration_state(),
+                indent=2,
+            )
+        )
+
+        print("\n--- Resource Metrics ---")
+        print(
+            json.dumps(
+                orchestrator.get_resource_metrics(),
+                indent=2,
+                default=str,
+            )
+        )
+
+    finally:
+        await orchestrator.shutdown()
+
 
 def run() -> None:
+    """Run the orchestrator or its demonstration mode."""
     try:
-        if len(sys.argv) > 1 and sys.argv[1] == "--demo":
+        demo_mode = len(sys.argv) > 1 and sys.argv[1] == "--demo"
+
+        if demo_mode:
             asyncio.run(run_demonstration())
         else:
             asyncio.run(main())
+
     except SettingsError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None

@@ -224,7 +224,8 @@ impl UserMetrics for MetricsCollector {
     }
 }
 
-/// Tournament-specific metrics
+
+/// Tournament-specific metrics.
 pub trait TournamentMetrics {
     fn inc_tournaments_created(&self);
     fn set_active_tournaments(&self, count: f64);
@@ -235,17 +236,17 @@ impl TournamentMetrics for MetricsCollector {
     fn inc_tournaments_created(&self) {
         self.tournaments_created_total.inc();
     }
-    
+
     fn set_active_tournaments(&self, count: f64) {
         self.active_tournaments.set(count);
     }
-    
+
     fn set_tournament_participants(&self, count: f64) {
         self.tournament_participants.set(count);
     }
 }
 
-/// System-specific metrics
+/// System-specific metrics.
 pub trait SystemMetrics {
     fn set_database_connections(&self, count: f64);
     fn set_websocket_connections(&self, count: f64);
@@ -255,20 +256,22 @@ impl SystemMetrics for MetricsCollector {
     fn set_database_connections(&self, count: f64) {
         self.database_connections.set(count);
     }
-    
+
     fn set_websocket_connections(&self, count: f64) {
         self.websocket_connections.set(count);
     }
 }
 
-/// Actix-web middleware for metrics collection
-pub async fn metrics_endpoint(metrics: web::Data<Arc<MetricsCollector>>) -> HttpResponse {
+/// Actix-web endpoint for exporting collected metrics.
+pub async fn metrics_endpoint(
+    metrics: web::Data<Arc<MetricsCollector>>,
+) -> HttpResponse {
     match metrics.export() {
         Ok(metrics_text) => HttpResponse::Ok()
             .content_type("text/plain; version=0.0.4; charset=utf-8")
             .body(metrics_text),
-        Err(e) => {
-            log::error!("Failed to export metrics: {}", e);
+        Err(error) => {
+            log::error!("Failed to export metrics: {error}");
             HttpResponse::InternalServerError().finish()
         }
     }
@@ -277,32 +280,37 @@ pub async fn metrics_endpoint(metrics: web::Data<Arc<MetricsCollector>>) -> Http
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn test_metrics_collector_creation() {
         let collector = MetricsCollector::new();
-        
-        // Test that all metrics are initialized
-        collector.http_requests_total
+
+        // Verify that the metrics are initialized and usable.
+        collector
+            .http_requests_total
             .with_label_values(&["GET", "/", "200"])
             .inc();
+
         collector.games_created_total.inc();
         collector.users_registered_total.inc();
-        
+
         assert!(collector.export().is_ok());
     }
-    
+
     #[test]
     fn test_metrics_export() {
         let collector = MetricsCollector::new();
-        
-        // Increment some metrics
-        collector.http_requests_total
+
+        // Record sample metrics.
+        collector
+            .http_requests_total
             .with_label_values(&["GET", "/", "200"])
             .inc();
+
         collector.games_created_total.inc();
 
         let exported = collector.export().unwrap();
+
         assert!(exported.contains("http_requests_total"));
         assert!(exported.contains("games_created_total"));
     }

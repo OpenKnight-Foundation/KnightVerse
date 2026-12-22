@@ -64,7 +64,7 @@ async fn full_authentication_lifecycle() {
             password: password.clone(),
         })
         .to_request();
-    let register_res = test::call_service(&app, register_req)).await;
+    let register_res = test::call_service(&app, register_req).await;
     let register_status = register_res.status();
     let register_body: serde_json::Value = test::read_body_json(register_res).await;
     assert!(

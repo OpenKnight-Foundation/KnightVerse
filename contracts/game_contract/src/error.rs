@@ -98,10 +98,8 @@ pub enum ContractError {
     FeeProposalExpired = 51,
     /// Fee proposal is still within its approval lifetime (#178)
     FeeProposalNotExpired = 53,
-    /// Stake/prize-pool limits have not been configured yet (SC-176)
-    LimitsNotConfigured = 54,
     /// Game already has an open dispute (SC-174)
-    DisputeAlreadyOpen = 55,
+    DisputeAlreadyOpen = 54,
 }
 
 #[allow(non_upper_case_globals)]
@@ -112,4 +110,6 @@ impl ContractError {
     pub const CircuitBreakerVoteNotFound: Self = Self::FeeProposalExpired;
     pub const InvalidAdminKey: Self = Self::FeeProposalNotExpired;
     pub const DisputeReasonTooLong: Self = Self::InvalidConfig;
+    /// Stake/prize-pool limits have not been configured yet (SC-176).
+    pub const StakeLimitsNotConfigured: Self = Self::InvalidConfig;
 }
